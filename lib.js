@@ -96,3 +96,16 @@ ${missed.length ? `<h2>MISSED TARGETS</h2><table>${th('Company', 'Fit', 'Notes')
 <h2>ALL CONTACTS (${leads.length})</h2><table>${th('Company', 'Contact · Role', 'Telegram', 'Priority', 'Fit', 'Day')}${leads.map((l) =>
     td(esc(l.company), esc(l.name + (l.position ? ' · ' + l.position : '')), esc(l.tgHandle || '–'), esc(l.priority), fitOf(l, T)?.fit ?? '–', 'D' + dayOf(l, ev))).join('')}</table>`;
 }
+
+import { createHmac } from 'node:crypto';
+/** Validate Telegram Mini App initData (HMAC, per core.telegram.org/bots/webapps) and that it's from `ownerId`. */
+export function verifyInit(initData, token, ownerId, now = Date.now() / 1000) {
+  const p = new URLSearchParams(initData || '');
+  const hash = p.get('hash'); p.delete('hash');
+  if (!hash) return false;
+  const str = [...p.entries()].map(([k, v]) => `${k}=${v}`).sort().join('\n');
+  const secret = createHmac('sha256', 'WebAppData').update(token).digest();
+  if (createHmac('sha256', secret).update(str).digest('hex') !== hash) return false;
+  let user = {}; try { user = JSON.parse(p.get('user') || '{}'); } catch {}
+  return now - Number(p.get('auth_date')) < 86400 && user.id === ownerId;
+}

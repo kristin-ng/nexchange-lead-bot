@@ -3,9 +3,11 @@
 import { Telegraf, Markup } from 'telegraf';
 import { readFileSync, writeFileSync, mkdirSync, existsSync } from 'node:fs';
 import { randomBytes } from 'node:crypto';
-import { kommoCsv, parseTargets, reportHtml, fitOf } from './lib.js';
+import { createServer } from 'node:http';
+import { kommoCsv, parseTargets, reportHtml, fitOf, verifyInit } from './lib.js';
 
-const { BOT_TOKEN, OWNER_ID, RESPONSIBLE_USER = 'Me' } = process.env;
+const { BOT_TOKEN, OWNER_ID, RESPONSIBLE_USER = 'Me', PORT = 3000 } = process.env;
+const WEBAPP_URL = (process.env.WEBAPP_URL || '').replace(/\/$/, '');   // public https URL of this service → enables the one-page forms
 if (!BOT_TOKEN) { console.error('Set BOT_TOKEN in lead-bot/.env'); process.exit(1); }
 
 // ---------- storage ----------
@@ -23,13 +25,50 @@ const esc = (s) => String(s ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').
 // ---------- bot ----------
 const bot = new Telegraf(BOT_TOKEN);
 const flow = new Map();   // chatId → { kind, step, data }  (one form at a time)
-const menu = Markup.keyboard([['➕ Add Lead', '📋 My Leads'], ['📍 Event']]).resize();
+const menu = Markup.keyboard([[WEBAPP_URL ? Markup.button.webApp('➕ Add Lead', WEBAPP_URL + '/lead') : '➕ Add Lead', '📋 My Leads'], ['📍 Event']]).resize();
 
 bot.use((ctx, next) => {                                   // only the owner may use the bot
   if (!ctx.from) return;
   if (!db.owner) { db.owner = ctx.from.id; save(); }       // first person in claims it (set OWNER_ID to lock)
   return ctx.from.id === db.owner ? next() : ctx.reply('⛔ Private bot.');
 });
+// ---------- one-page forms (Telegram Mini App) ----------
+const FORM = readFileSync(new URL('./form.html', import.meta.url), 'utf8');
+const clip = (v, n = 500) => String(v ?? '').trim().slice(0, n);
+const handle = (t) => (t && !t.startsWith('@') ? '@' + t.replace(/^.*t\.me\//, '') : t);
+createServer(async (req, res) => {
+  const path = req.url.split('?')[0];
+  const send = (code, body, type = 'application/json') => { res.writeHead(code, { 'content-type': type }); res.end(typeof body === 'string' ? body : JSON.stringify(body)); };
+  try {
+    if (req.method === 'GET' && (path === '/lead' || path === '/event')) return send(200, FORM, 'text/html; charset=utf-8');
+    if (!path.startsWith('/api/')) return send(200, 'ok', 'text/plain');
+    if (!verifyInit(req.headers['x-init'], BOT_TOKEN, db.owner)) return send(401, { error: 'unauthorized' });
+    if (path === '/api/events') return send(200, { active: db.active, events: db.events.filter((e) => !e.completed).map(({ id, name }) => ({ id, name })) });
+    let raw = '';
+    for await (const c of req) { raw += c; if (raw.length > 1e5) return send(413, { error: 'too large' }); }
+    const d = JSON.parse(raw || '{}');
+    if (path === '/api/lead') {
+      if (!clip(d.name)) return send(400, { error: 'name required' });
+      if (!ev(d.event)) return send(400, { error: 'unknown event' });
+      const lead = { id: id(), createdAt: new Date().toISOString(), event: d.event, name: clip(d.name), tgHandle: handle(clip(d.tgHandle, 64)),
+        position: clip(d.position), company: clip(d.company), priority: ['High', 'Medium', 'Low'].includes(d.priority) ? d.priority : 'Medium', description: clip(d.description, 2000) };
+      db.leads.push(lead); db.active = lead.event; save();
+      await bot.telegram.sendMessage(db.owner, `✅ Saved.\n\n${card(lead)}`, { parse_mode: 'HTML', ...leadKb(lead) });
+      return send(200, { ok: true });
+    }
+    if (path === '/api/event') {
+      const D = /^\d{4}-\d{2}-\d{2}$/;
+      if (!clip(d.name) || !D.test(d.start) || !D.test(d.end) || d.end < d.start) return send(400, { error: 'check name and dates' });
+      const e = { id: id(), name: clip(d.name), start: d.start, end: d.end, targets: [], completed: false };
+      db.events.push(e); db.active = e.id; save();
+      const c = evCard(e);
+      await bot.telegram.sendMessage(db.owner, `✅ Event added and set active.\n\n${c.text}`, { parse_mode: 'HTML', ...c.kb });
+      return send(200, { ok: true });
+    }
+    return send(404, { error: 'not found' });
+  } catch (e) { console.error('http', e.message); return send(500, { error: 'server error' }); }
+}).listen(PORT, () => console.log(`forms on :${PORT} ${WEBAPP_URL ? '→ ' + WEBAPP_URL : '(WEBAPP_URL not set: chat forms only)'}`));
+
 bot.catch((e, ctx) => console.error('error', ctx.updateType, e.message));
 bot.start((ctx) => ctx.replyWithHTML(`👋 Ready. ➕ <b>Add Lead</b>, 📋 <b>My Leads</b>, 📍 <b>Event</b>.\n/cancel stops any form.`, menu));
 bot.command('cancel', (ctx) => { flow.delete(ctx.chat.id); return ctx.reply('Cancelled.', menu); });
@@ -52,6 +91,7 @@ function ask(ctx, f) {
   return ctx.replyWithHTML(prompt, optional ? skipKb() : undefined);
 }
 async function startAdd(ctx) {
+  if (WEBAPP_URL) return ctx.reply('Open the form:', Markup.inlineKeyboard([[Markup.button.webApp('📝 New lead', WEBAPP_URL + '/lead')]]));
   if (!db.active || !ev(db.active)) return ctx.reply('Pick or add an event first (📍 Event) so the lead gets tagged.');
   const f = { kind: 'lead', step: 0, data: {} };
   flow.set(ctx.chat.id, f);
@@ -151,7 +191,7 @@ bot.action(/^ldy:(\w+)$/, async (ctx) => {
 // ---------- Events ----------
 const eventsView = () => {
   const rows = db.events.map((e) => [Markup.button.callback(`${e.id === db.active ? '✅ ' : ''}${e.name}${e.completed ? ' 🏁' : ''}`, `ev:${e.id}`)]);
-  rows.push([Markup.button.callback('➕ Add event', 'evadd')]);
+  rows.push([WEBAPP_URL ? Markup.button.webApp('➕ Add event', WEBAPP_URL + '/event') : Markup.button.callback('➕ Add event', 'evadd')]);
   return { text: db.events.length ? '📍 <b>Events</b> — tap one to open it. ✅ = active (new leads get this tag).' : '📍 No events yet.', kb: Markup.inlineKeyboard(rows) };
 };
 const showEvents = (ctx) => { const v = eventsView(); return ctx.replyWithHTML(v.text, v.kb); };
