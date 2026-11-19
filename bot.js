@@ -84,7 +84,10 @@ createServer(async (req, res) => {
 }).listen(PORT, () => console.log(`forms on :${PORT} ${WEBAPP_URL ? '→ ' + WEBAPP_URL : '(WEBAPP_URL not set: chat forms only)'}`));
 
 bot.catch((e, ctx) => console.error('error', ctx.updateType, e.message));
-bot.start((ctx) => ctx.replyWithHTML(`👋 Ready. ➕ <b>Add Lead</b>, 📋 <b>My Leads</b>, 📍 <b>Event</b>.\n/cancel stops any form.`, menu));
+const EPHEMERAL = process.env.RAILWAY_ENVIRONMENT && !process.env.DATA_DIR;   // on Railway without a volume path, data dies on every redeploy
+if (EPHEMERAL) console.warn('⚠️ DATA_DIR not set: events and leads are wiped on every redeploy. Add a volume and set DATA_DIR.');
+bot.command('backup', (ctx) => ctx.replyWithDocument({ source: Buffer.from(JSON.stringify(db, null, 1)), filename: 'lead-bot-backup.json' }, { caption: `${db.events.length} events · ${db.leads.length} leads${EPHEMERAL ? '\n⚠️ DATA_DIR is not set, so this is NOT saved across redeploys' : ''}` }));
+bot.start((ctx) => ctx.replyWithHTML(`${EPHEMERAL ? '⚠️ <b>Storage is temporary</b>: set DATA_DIR to a Railway volume or events/leads vanish on redeploy. Use /backup to download them.\n\n' : ''}👋 Ready. ➕ <b>Add Lead</b>, 📋 <b>My Leads</b>, 📍 <b>Event</b>.\n/cancel stops any form.`, menu));
 bot.command('cancel', (ctx) => { flow.delete(ctx.chat.id); return ctx.reply('Cancelled.', menu); });
 
 // A lead already in the same event (same @handle, or same name + company) is a duplicate.
