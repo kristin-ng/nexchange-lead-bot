@@ -10,5 +10,8 @@
     "nodemailer": "^10.6.0",
     "pdfmake": "^0.3.14",
     "telegraf": "^4.16.3"
+  },
+  "engines": {
+    "node": ">=22"
   }
 }
