@@ -1,0 +1,12 @@
+[build]
+builder = "nixpacks"
+
+[deploy]
+startCommand = "node bot.js"
+restartPolicyType = "on_failure"
+restartPolicyMaxRetries = 10
+
+# Telegram long polling allows ONE live poller per bot token: stop the old
+# instance before starting the new one, and never run more than one.
+overlapSeconds = 0
+numReplicas = 1

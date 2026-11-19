@@ -1,0 +1,257 @@
+// Personal sales-lead bot: Add Lead (form) · My Leads (view/update) · Event (add, targets, report).
+// Storage: data/store.json. Export per event → Kommo import CSV (stage Outreached, tag = event, responsible = you).
+import { Telegraf, Markup } from 'telegraf';
+import { readFileSync, writeFileSync, mkdirSync, existsSync } from 'node:fs';
+import { randomBytes } from 'node:crypto';
+import { kommoCsv, parseTargets, reportHtml, fitOf } from './lib.js';
+
+const { BOT_TOKEN, OWNER_ID, RESPONSIBLE_USER = 'Me' } = process.env;
+if (!BOT_TOKEN) { console.error('Set BOT_TOKEN in lead-bot/.env'); process.exit(1); }
+
+// ---------- storage ----------
+const DIR = process.env.DATA_DIR || new URL('./data', import.meta.url).pathname;   // on Railway: point at the volume
+mkdirSync(DIR, { recursive: true });
+const FILE = `${DIR}/store.json`;
+const db = existsSync(FILE) ? JSON.parse(readFileSync(FILE, 'utf8')) : { owner: null, active: null, events: [], leads: [] };
+if (OWNER_ID) db.owner = Number(OWNER_ID);
+const save = () => writeFileSync(FILE, JSON.stringify(db, null, 1));
+const id = () => randomBytes(4).toString('hex');
+const ev = (eid) => db.events.find((e) => e.id === eid);
+const evName = (eid) => ev(eid)?.name || '';
+const esc = (s) => String(s ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+
+// ---------- bot ----------
+const bot = new Telegraf(BOT_TOKEN);
+const flow = new Map();   // chatId → { kind, step, data }  (one form at a time)
+const menu = Markup.keyboard([['➕ Add Lead', '📋 My Leads'], ['📍 Event']]).resize();
+
+bot.use((ctx, next) => {                                   // only the owner may use the bot
+  if (!ctx.from) return;
+  if (!db.owner) { db.owner = ctx.from.id; save(); }       // first person in claims it (set OWNER_ID to lock)
+  return ctx.from.id === db.owner ? next() : ctx.reply('⛔ Private bot.');
+});
+bot.catch((e, ctx) => console.error('error', ctx.updateType, e.message));
+bot.start((ctx) => ctx.replyWithHTML(`👋 Ready. ➕ <b>Add Lead</b>, 📋 <b>My Leads</b>, 📍 <b>Event</b>.\n/cancel stops any form.`, menu));
+bot.command('cancel', (ctx) => { flow.delete(ctx.chat.id); return ctx.reply('Cancelled.', menu); });
+
+// ---------- Add lead (interactive form) ----------
+const LEAD_STEPS = [
+  ['name', "👤 Lead's <b>name</b>?"],
+  ['tgHandle', '📱 <b>Telegram handle</b>? (@username)', true],
+  ['position', '💼 <b>Position / title</b>?', true],
+  ['company', '🏢 <b>Company</b>?', true],
+  ['priority', '🔥 <b>Priority</b>?'],
+  ['description', '📝 <b>Notes</b>?', true],
+];
+const skipKb = (extra = []) => Markup.inlineKeyboard([[...extra, Markup.button.callback('⏭ Skip', 'skip')]]);
+const prioKb = (pre) => Markup.inlineKeyboard([['High', 'Medium', 'Low'].map((p) => Markup.button.callback(({ High: '🔴', Medium: '🟡', Low: '🟢' })[p] + ' ' + p, `${pre}:${p}`))]);
+
+function ask(ctx, f) {
+  const [key, prompt, optional] = LEAD_STEPS[f.step];
+  if (key === 'priority') return ctx.replyWithHTML(prompt, prioKb('fp'));
+  return ctx.replyWithHTML(prompt, optional ? skipKb() : undefined);
+}
+async function startAdd(ctx) {
+  if (!db.active || !ev(db.active)) return ctx.reply('Pick or add an event first (📍 Event) so the lead gets tagged.');
+  const f = { kind: 'lead', step: 0, data: {} };
+  flow.set(ctx.chat.id, f);
+  await ctx.replyWithHTML(`➕ New lead for <b>${esc(evName(db.active))}</b>`);
+  return ask(ctx, f);
+}
+async function nextStep(ctx, f) {
+  f.step++;
+  if (f.step < LEAD_STEPS.length) return ask(ctx, f);
+  flow.delete(ctx.chat.id);
+  const lead = { id: id(), createdAt: new Date().toISOString(), event: db.active, priority: 'Medium', ...f.data };
+  db.leads.push(lead); save();
+  await ctx.replyWithHTML(`✅ Saved.\n\n${card(lead)}`, leadKb(lead));
+  return ctx.reply('Next?', menu);
+}
+bot.hears('➕ Add Lead', startAdd);
+bot.command('add', startAdd);
+bot.action('skip', async (ctx) => {
+  await ctx.answerCbQuery();
+  const f = flow.get(ctx.chat.id);
+  if (f?.kind !== 'lead') return;
+  try { await ctx.editMessageReplyMarkup(); } catch {}
+  return nextStep(ctx, f);
+});
+bot.action(/^fp:(High|Medium|Low)$/, async (ctx) => {
+  await ctx.answerCbQuery();
+  const f = flow.get(ctx.chat.id);
+  if (f?.kind !== 'lead') return;
+  f.data.priority = ctx.match[1];
+  try { await ctx.editMessageReplyMarkup(); } catch {}
+  return nextStep(ctx, f);
+});
+
+// ---------- My leads (list, view, update) ----------
+const PAGE = 8;
+const card = (l) =>
+  `👤 <b>${esc(l.name)}</b>\n📱 ${esc(l.tgHandle || '—')}\n💼 ${esc(l.position || '—')}\n🏢 ${esc(l.company || '—')}\n🔥 ${l.priority}\n📝 ${esc(l.description || '—')}\n📍 ${esc(evName(l.event) || '—')}`;
+const FIELDS = { name: 'Name', tgHandle: 'Telegram', position: 'Position', company: 'Company', description: 'Notes' };
+const leadKb = (l) => Markup.inlineKeyboard([
+  ['High', 'Medium', 'Low'].map((p) => Markup.button.callback(({ High: '🔴', Medium: '🟡', Low: '🟢' })[p] + (l.priority === p ? '✅' : ''), `lp:${l.id}:${p}`)),
+  Object.entries(FIELDS).map(([k, label]) => Markup.button.callback('✏️ ' + label, `le:${l.id}:${k}`)),
+  [Markup.button.callback('🗑 Delete', `ld:${l.id}`), Markup.button.callback('⬅️ List', 'll:0:' + (l.event || '*'))],
+]);
+
+function listView(page, eid) {                              // eid '*' = all events
+  const all = db.leads.filter((l) => eid === '*' || l.event === eid).reverse();
+  const slice = all.slice(page * PAGE, page * PAGE + PAGE);
+  const rows = slice.map((l) => [Markup.button.callback(`${l.name}${l.company ? ' · ' + l.company : ''}`, `lv:${l.id}`)]);
+  const nav = [];
+  if (page > 0) nav.push(Markup.button.callback('◀️', `ll:${page - 1}:${eid}`));
+  if ((page + 1) * PAGE < all.length) nav.push(Markup.button.callback('▶️', `ll:${page + 1}:${eid}`));
+  if (nav.length) rows.push(nav);
+  rows.push([Markup.button.callback(eid === '*' ? '📍 This event only' : '🌐 All events', `ll:0:${eid === '*' ? db.active || '*' : '*'}`)]);
+  const scope = eid === '*' ? 'all events' : evName(eid);
+  return { text: `📋 <b>${all.length}</b> lead${all.length === 1 ? '' : 's'} · ${esc(scope)}${all.length > PAGE ? ` (page ${page + 1})` : ''}`, kb: Markup.inlineKeyboard(rows) };
+}
+bot.hears('📋 My Leads', (ctx) => { const v = listView(0, db.active || '*'); return ctx.replyWithHTML(v.text, v.kb); });
+bot.command('leads', (ctx) => { const v = listView(0, db.active || '*'); return ctx.replyWithHTML(v.text, v.kb); });
+bot.action(/^ll:(\d+):(\S+)$/, async (ctx) => {
+  await ctx.answerCbQuery();
+  const v = listView(Number(ctx.match[1]), ctx.match[2]);
+  try { await ctx.editMessageText(v.text, { parse_mode: 'HTML', ...v.kb }); } catch {}
+});
+const leadOf = (lid) => db.leads.find((l) => l.id === lid);
+bot.action(/^lv:(\w+)$/, async (ctx) => {
+  await ctx.answerCbQuery();
+  const l = leadOf(ctx.match[1]);
+  if (!l) return ctx.reply('Lead not found.');
+  try { await ctx.editMessageText(card(l), { parse_mode: 'HTML', ...leadKb(l) }); } catch {}
+});
+bot.action(/^lp:(\w+):(High|Medium|Low)$/, async (ctx) => {
+  await ctx.answerCbQuery();
+  const l = leadOf(ctx.match[1]);
+  if (!l) return;
+  l.priority = ctx.match[2]; save();
+  try { await ctx.editMessageText(card(l), { parse_mode: 'HTML', ...leadKb(l) }); } catch {}
+});
+bot.action(/^le:(\w+):(\w+)$/, async (ctx) => {
+  await ctx.answerCbQuery();
+  const l = leadOf(ctx.match[1]);
+  if (!l || !FIELDS[ctx.match[2]]) return;
+  flow.set(ctx.chat.id, { kind: 'edit', data: { id: l.id, field: ctx.match[2] } });
+  return ctx.replyWithHTML(`New <b>${FIELDS[ctx.match[2]]}</b> for ${esc(l.name)}? (send <code>-</code> to clear)`);
+});
+bot.action(/^ld:(\w+)$/, async (ctx) => {
+  await ctx.answerCbQuery();
+  const l = leadOf(ctx.match[1]);
+  if (!l) return;
+  try { await ctx.editMessageText(`Delete <b>${esc(l.name)}</b>?`, { parse_mode: 'HTML', ...Markup.inlineKeyboard([[Markup.button.callback('✅ Yes, delete', `ldy:${l.id}`), Markup.button.callback('Cancel', `lv:${l.id}`)]]) }); } catch {}
+});
+bot.action(/^ldy:(\w+)$/, async (ctx) => {
+  await ctx.answerCbQuery();
+  db.leads = db.leads.filter((l) => l.id !== ctx.match[1]); save();
+  try { await ctx.editMessageText('🗑 Deleted.'); } catch {}
+});
+
+// ---------- Events ----------
+const eventsView = () => {
+  const rows = db.events.map((e) => [Markup.button.callback(`${e.id === db.active ? '✅ ' : ''}${e.name}${e.completed ? ' 🏁' : ''}`, `ev:${e.id}`)]);
+  rows.push([Markup.button.callback('➕ Add event', 'evadd')]);
+  return { text: db.events.length ? '📍 <b>Events</b> — tap one to open it. ✅ = active (new leads get this tag).' : '📍 No events yet.', kb: Markup.inlineKeyboard(rows) };
+};
+const showEvents = (ctx) => { const v = eventsView(); return ctx.replyWithHTML(v.text, v.kb); };
+bot.hears('📍 Event', showEvents);
+bot.command('event', showEvents);
+bot.action('evadd', async (ctx) => {
+  await ctx.answerCbQuery();
+  flow.set(ctx.chat.id, { kind: 'event', step: 0, data: {} });
+  return ctx.replyWithHTML('🆕 Event <b>name</b>?');
+});
+const evCard = (e) => {
+  const n = db.leads.filter((l) => l.event === e.id).length;
+  const kb = Markup.inlineKeyboard([
+    [Markup.button.callback(e.id === db.active ? '✅ Active' : '▶️ Set active', `eva:${e.id}`), Markup.button.callback(`🎯 Targets (${e.targets?.length || 0})`, `evt:${e.id}`)],
+    [Markup.button.callback('📥 Kommo CSV', `evk:${e.id}`), Markup.button.callback(e.completed ? '🏁 Re-run report' : '🏁 Complete event', `evc:${e.id}`)],
+    [Markup.button.callback('⬅️ Events', 'evl')],
+  ]);
+  return { text: `📍 <b>${esc(e.name)}</b>${e.completed ? ' 🏁' : ''}\n🗓 ${e.start} → ${e.end}\n👥 ${n} lead${n === 1 ? '' : 's'} · 🎯 ${e.targets?.length || 0} targets`, kb };
+};
+bot.action('evl', async (ctx) => { await ctx.answerCbQuery(); const v = eventsView(); try { await ctx.editMessageText(v.text, { parse_mode: 'HTML', ...v.kb }); } catch {} });
+bot.action(/^ev:(\w+)$/, async (ctx) => {
+  await ctx.answerCbQuery();
+  const e = ev(ctx.match[1]);
+  if (!e) return;
+  const c = evCard(e);
+  try { await ctx.editMessageText(c.text, { parse_mode: 'HTML', ...c.kb }); } catch {}
+});
+bot.action(/^eva:(\w+)$/, async (ctx) => {
+  await ctx.answerCbQuery('Active event set');
+  db.active = ctx.match[1]; save();
+  const c = evCard(ev(db.active));
+  try { await ctx.editMessageText(c.text, { parse_mode: 'HTML', ...c.kb }); } catch {}
+});
+bot.action(/^evt:(\w+)$/, async (ctx) => {
+  await ctx.answerCbQuery();
+  flow.set(ctx.chat.id, { kind: 'targets', data: { id: ctx.match[1] } });
+  return ctx.replyWithHTML('🎯 Upload the target list as a <b>.csv file</b>.\nColumns: <code>company, fit, notes</code> (fit = 0-100 score; header row optional). This replaces any previous list.');
+});
+bot.on('document', async (ctx) => {
+  const f = flow.get(ctx.chat.id);
+  if (f?.kind !== 'targets') return ctx.reply('Open 📍 Event → an event → 🎯 Targets first, then upload.');
+  try {
+    const url = await ctx.telegram.getFileLink(ctx.message.document.file_id);
+    const targets = parseTargets(await (await fetch(url)).text());
+    if (!targets.length) return ctx.reply("Couldn't read any companies from that file. Check it has a company column.");
+    ev(f.data.id).targets = targets; save(); flow.delete(ctx.chat.id);
+    const have = db.leads.filter((l) => l.event === f.data.id);
+    const hit = targets.filter((t) => have.some((l) => fitOf(l, [t]))).length;
+    return ctx.replyWithHTML(`🎯 Loaded <b>${targets.length}</b> targets. <b>${hit}</b> already matched by your leads.`);
+  } catch (e) { return ctx.reply('Upload failed: ' + e.message); }
+});
+bot.action(/^evk:(\w+)$/, async (ctx) => {
+  await ctx.answerCbQuery();
+  const e = ev(ctx.match[1]), ls = db.leads.filter((l) => l.event === e.id);
+  if (!ls.length) return ctx.reply('No leads in this event yet.');
+  return ctx.replyWithDocument({ source: Buffer.from(kommoCsv(ls.map((l) => ({ ...l, event: e.name })), RESPONSIBLE_USER)), filename: `kommo_${e.name.replace(/\W+/g, '_')}.csv` },
+    { caption: `${ls.length} leads · stage Outreached · tag "${e.name}" · responsible ${RESPONSIBLE_USER}` });
+});
+bot.action(/^evc:(\w+)$/, async (ctx) => {
+  await ctx.answerCbQuery();
+  const e = ev(ctx.match[1]);
+  e.completed = true; if (db.active === e.id) db.active = null; save();
+  const ls = db.leads.filter((l) => l.event === e.id);
+  await ctx.replyWithDocument({ source: Buffer.from(reportHtml(e, ls, RESPONSIBLE_USER)), filename: `${e.name.replace(/\W+/g, '_')}_report.html` },
+    { caption: `🏁 ${e.name} completed. Open the file, then Print → Save as PDF.` });
+  return ctx.replyWithDocument({ source: Buffer.from(kommoCsv(ls.map((l) => ({ ...l, event: e.name })), RESPONSIBLE_USER)), filename: `kommo_${e.name.replace(/\W+/g, '_')}.csv` },
+    { caption: 'Kommo import file' });
+});
+
+// ---------- free text drives the active form ----------
+const DATE = /^(\d{4})-(\d{2})-(\d{2})$/;
+bot.on('text', async (ctx) => {
+  const text = ctx.message.text.trim(), f = flow.get(ctx.chat.id);
+  if (!f || text.startsWith('/')) return;
+  if (f.kind === 'lead') {
+    const [key, , optional] = LEAD_STEPS[f.step];
+    if (key === 'priority') return ctx.reply('Tap one of the priority buttons 👆');
+    f.data[key] = key === 'tgHandle' && !text.startsWith('@') ? '@' + text.replace(/^.*t\.me\//, '') : text;
+    return nextStep(ctx, f);
+  }
+  if (f.kind === 'edit') {
+    const l = leadOf(f.data.id);
+    flow.delete(ctx.chat.id);
+    if (!l) return ctx.reply('Lead not found.');
+    l[f.data.field] = text === '-' ? '' : text; save();
+    return ctx.replyWithHTML(`✅ Updated.\n\n${card(l)}`, leadKb(l));
+  }
+  if (f.kind === 'event') {
+    if (f.step === 0) { f.data.name = text; f.step = 1; return ctx.replyWithHTML('📅 <b>Start date</b>? (YYYY-MM-DD)'); }
+    if (!DATE.test(text) || isNaN(new Date(text))) return ctx.reply('Use the format YYYY-MM-DD, e.g. 2026-11-15');
+    if (f.step === 1) { f.data.start = text; f.step = 2; return ctx.replyWithHTML('📅 <b>End date</b>? (YYYY-MM-DD)'); }
+    if (text < f.data.start) return ctx.reply('End date is before the start date. Try again.');
+    const e = { id: id(), name: f.data.name, start: f.data.start, end: text, targets: [], completed: false };
+    db.events.push(e); db.active = e.id; save(); flow.delete(ctx.chat.id);
+    const c = evCard(e);
+    return ctx.replyWithHTML(`✅ Event added and set active.\n\n${c.text}`, c.kb);
+  }
+});
+
+bot.launch().catch((e) => { console.error('launch failed:', e.message); process.exit(1); });
+console.log(`lead-bot running · responsible user: ${RESPONSIBLE_USER}`);
+process.once('SIGINT', () => bot.stop('SIGINT'));
+process.once('SIGTERM', () => bot.stop('SIGTERM'));
