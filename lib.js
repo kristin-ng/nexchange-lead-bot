@@ -11,9 +11,16 @@ const kdate = (iso) => {
   return `${p(d.getMonth() + 1)}/${p(d.getDate())}/${d.getFullYear()} ${h}:${p(d.getMinutes())} ${d.getHours() < 12 ? 'AM' : 'PM'}`;
 };
 
+/** Identity of a lead: Telegram handle if there is one, else name + company. */
+export const leadKey = (l) => {
+  const h = String(l.tgHandle || '').toLowerCase().replace(/^@|^.*t\.me\//g, '').trim();
+  return h || String(l.name || '').toLowerCase().replace(/[^a-z0-9]/g, '') + '|' + String(l.company || '').toLowerCase().replace(/[^a-z0-9]/g, '');
+};
+export const dedupe = (leads) => { const seen = new Set(); return leads.filter((l) => !seen.has(leadKey(l)) && seen.add(leadKey(l))); };
+
 /** Kommo import CSV (semicolon-delimited, same columns as import_example_leads_beta). Tag = event name, stage = Outreached. */
 export function kommoCsv(leads, responsible) {
-  const rows = leads.map((l) => {
+  const rows = dedupe(leads).map((l) => {
     const r = Array(KOMMO_HEADER.length).fill('');
     const notes = [l.description, l.priority && `Priority: ${l.priority}`, l.tgHandle && `Telegram: ${l.tgHandle}`].filter(Boolean);
     r[0] = l.company || l.name; r[2] = responsible; r[3] = kdate(l.createdAt); r[4] = responsible;
@@ -44,12 +51,12 @@ export function parseCsv(text) {
 }
 
 /** Target list CSV → [{company, fit, notes}]. Headers optional: company/name, fit/score, notes. */
-export function parseTargets(text) {
+export function parseTargets(text, noHeader = false) {
   const rows = parseCsv(text);
   if (!rows.length) return [];
   const h = rows[0].map((x) => x.trim().toLowerCase());
   const find = (...ks) => h.findIndex((x) => ks.some((k) => x.includes(k)));
-  const hasHeader = find('company', 'name', 'fit', 'score') !== -1;
+  const hasHeader = !noHeader && find('company', 'name', 'fit', 'score') !== -1;
   let [ci, fi, ni] = hasHeader ? [find('company', 'name'), find('fit', 'score'), find('note')] : [0, 1, 2];
   if (ci === -1) ci = 0;
   return rows.slice(hasHeader ? 1 : 0).map((r) => ({

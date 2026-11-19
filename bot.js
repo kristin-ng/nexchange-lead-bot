@@ -5,7 +5,7 @@ import { readFileSync, writeFileSync, mkdirSync, existsSync } from 'node:fs';
 import { randomBytes } from 'node:crypto';
 import { createServer } from 'node:http';
 import nodemailer from 'nodemailer';
-import { kommoCsv, parseTargets, reportPdf, fitOf, mergeTargets, verifyInit } from './lib.js';
+import { kommoCsv, parseTargets, reportPdf, fitOf, mergeTargets, leadKey, dedupe, verifyInit } from './lib.js';
 
 const { BOT_TOKEN, OWNER_ID, RESPONSIBLE_USER = 'Me', PORT = 3000 } = process.env;
 const { SMTP_URL, SMTP_FROM, REPORT_EMAIL = 'kristin@nexchange.co.uk' } = process.env;   // SMTP_URL e.g. smtps://user:app-password@smtp.gmail.com
@@ -42,7 +42,7 @@ createServer(async (req, res) => {
   const path = req.url.split('?')[0];
   const send = (code, body, type = 'application/json') => { res.writeHead(code, { 'content-type': type }); res.end(typeof body === 'string' ? body : JSON.stringify(body)); };
   try {
-    if (req.method === 'GET' && (path === '/lead' || path === '/event')) return send(200, FORM, 'text/html; charset=utf-8');
+    if (req.method === 'GET' && (path === '/lead' || path === '/event' || path === '/target')) return send(200, FORM, 'text/html; charset=utf-8');
     if (!path.startsWith('/api/')) return send(200, 'ok', 'text/plain');
     if (!verifyInit(req.headers['x-init'], BOT_TOKEN, db.owner)) return send(401, { error: 'unauthorized' });
     if (path === '/api/events') return send(200, { active: db.active, events: db.events.filter((e) => !e.completed).map(({ id, name }) => ({ id, name })) });
@@ -54,6 +54,8 @@ createServer(async (req, res) => {
       if (!ev(d.event)) return send(400, { error: 'unknown event' });
       const lead = { id: id(), createdAt: new Date().toISOString(), event: d.event, name: clip(d.name), tgHandle: handle(clip(d.tgHandle, 64)),
         position: clip(d.position), company: clip(d.company), priority: ['High', 'Medium', 'Low'].includes(d.priority) ? d.priority : 'Medium', description: clip(d.description, 2000) };
+      const dup = dupOf(lead);
+      if (dup) return send(409, { error: `already added: ${dup.name}${dup.company ? ' (' + dup.company + ')' : ''}. Edit it in My Leads.` });
       db.leads.push(lead); db.active = lead.event; save();
       await bot.telegram.sendMessage(db.owner, `✅ Saved.\n\n${card(lead)}`, { parse_mode: 'HTML', ...leadKb(lead) });
       return send(200, { ok: true });
@@ -67,6 +69,13 @@ createServer(async (req, res) => {
       await bot.telegram.sendMessage(db.owner, `✅ Event added and set active.\n\n${c.text}`, { parse_mode: 'HTML', ...c.kb });
       return send(200, { ok: true });
     }
+    if (path === '/api/target') {
+      const e = ev(d.event);
+      if (!e || !clip(d.company)) return send(400, { error: 'company required' });
+      const m = mergeTargets(e.targets || [], [{ company: clip(d.company, 120), fit: Math.min(100, Math.max(0, Number(d.fit) || 0)), notes: clip(d.notes, 300) }]);
+      e.targets = m.targets; save();
+      return send(200, { ok: true, msg: `${m.added ? 'Added' : 'Updated'} ${clip(d.company, 120)}. ${m.targets.length} targets in ${e.name}.` });
+    }
     return send(404, { error: 'not found' });
   } catch (e) { console.error('http', e.message); return send(500, { error: 'server error' }); }
 }).listen(PORT, () => console.log(`forms on :${PORT} ${WEBAPP_URL ? '→ ' + WEBAPP_URL : '(WEBAPP_URL not set: chat forms only)'}`));
@@ -74,6 +83,9 @@ createServer(async (req, res) => {
 bot.catch((e, ctx) => console.error('error', ctx.updateType, e.message));
 bot.start((ctx) => ctx.replyWithHTML(`👋 Ready. ➕ <b>Add Lead</b>, 📋 <b>My Leads</b>, 📍 <b>Event</b>.\n/cancel stops any form.`, menu));
 bot.command('cancel', (ctx) => { flow.delete(ctx.chat.id); return ctx.reply('Cancelled.', menu); });
+
+// A lead already in the same event (same @handle, or same name + company) is a duplicate.
+const dupOf = (lead) => db.leads.find((l) => l.event === lead.event && leadKey(l) === leadKey(lead));
 
 // ---------- Add lead (interactive form) ----------
 const LEAD_STEPS = [
@@ -105,6 +117,8 @@ async function nextStep(ctx, f) {
   if (f.step < LEAD_STEPS.length) return ask(ctx, f);
   flow.delete(ctx.chat.id);
   const lead = { id: id(), createdAt: new Date().toISOString(), event: db.active, priority: 'Medium', ...f.data };
+  const dup = dupOf(lead);
+  if (dup) return ctx.replyWithHTML(`⚠️ Not saved: <b>${esc(dup.name)}</b> is already in this event. Open it in 📋 My Leads to update it.`, menu);
   db.leads.push(lead); save();
   await ctx.replyWithHTML(`✅ Saved.\n\n${card(lead)}`, leadKb(lead));
   return ctx.reply('Next?', menu);
@@ -208,6 +222,7 @@ const evCard = (e) => {
   const n = db.leads.filter((l) => l.event === e.id).length;
   const kb = Markup.inlineKeyboard([
     [Markup.button.callback(e.id === db.active ? '✅ Active' : '▶️ Set active', `eva:${e.id}`), Markup.button.callback(`🎯 Targets (${e.targets?.length || 0})`, `evt:${e.id}`)],
+    ...(WEBAPP_URL ? [[Markup.button.webApp('➕ Add one target', `${WEBAPP_URL}/target?e=${e.id}`)]] : []),
     [Markup.button.callback('📥 Kommo CSV', `evk:${e.id}`), Markup.button.callback(e.completed ? '🏁 Re-run report' : '🏁 Complete event', `evc:${e.id}`)],
     [Markup.button.callback('⬅️ Events', 'evl')],
   ]);
@@ -230,7 +245,7 @@ bot.action(/^eva:(\w+)$/, async (ctx) => {
 bot.action(/^evt:(\w+)$/, async (ctx) => {
   await ctx.answerCbQuery();
   flow.set(ctx.chat.id, { kind: 'targets', data: { id: ctx.match[1] } });
-  return ctx.replyWithHTML('🎯 Upload the target list as a <b>.csv file</b>.\nColumns: <code>company, fit, notes</code> (fit = 0-100 score; header row optional).\nFiles <b>add to</b> the existing list: new companies are appended, matching ones get their fit/notes updated. Upload as many as you like.', Markup.inlineKeyboard([[Markup.button.callback('🗑 Clear all targets', 'evtclr:' + ctx.match[1])]]));
+  return ctx.replyWithHTML('🎯 Upload the target list as a <b>.csv file</b>.\nColumns: <code>company, fit, notes</code> (fit = 0-100 score; header row optional).\nOr type one per message: <code>Company, 85, notes</code>.\nFiles <b>add to</b> the existing list: new companies are appended, matching ones get their fit/notes updated. Upload as many as you like.', Markup.inlineKeyboard([[Markup.button.callback('🗑 Clear all targets', 'evtclr:' + ctx.match[1])]]));
 });
 bot.action(/^evtclr:(\w+)$/, async (ctx) => {
   await ctx.answerCbQuery();
@@ -282,6 +297,11 @@ const DATE = /^(\d{4})-(\d{2})-(\d{2})$/;
 bot.on('text', async (ctx) => {
   const text = ctx.message.text.trim(), f = flow.get(ctx.chat.id);
   if (!f || text.startsWith('/')) return;
+  if (f.kind === 'targets') {                  // typed one by one: "Company, 85, notes"
+    const e = ev(f.data.id), m = mergeTargets(e.targets || [], parseTargets(text, true));
+    e.targets = m.targets; save();
+    return ctx.reply(`🎯 ${m.added ? 'Added' : 'Updated'}. ${m.targets.length} targets total. Send another, upload a CSV, or /cancel.`);
+  }
   if (f.kind === 'lead') {
     const [key, , optional] = LEAD_STEPS[f.step];
     if (key === 'priority') return ctx.reply('Tap one of the priority buttons 👆');

@@ -19,7 +19,8 @@ button.ghost{background:var(--card);color:var(--tx);margin-top:10px}button:disab
 </style></head><body><main id="app"></main>
 <script>
 const tg = Telegram.WebApp; tg.ready(); tg.expand();
-const mode = location.pathname.replace(/\W/g, '') === 'event' ? 'event' : 'lead';
+const mode = ['event', 'target'].find((m) => location.pathname.replace(/\W/g, '') === m) || 'lead';
+const EV = new URLSearchParams(location.search).get('e');
 const app = document.getElementById('app');
 const PRIO = ['High', 'Medium', 'Low'];
 const SPEC = {
@@ -35,6 +36,10 @@ const SPEC = {
     { k: 'name', label: 'Event name', type: 'text', req: 1 },
     { k: 'start', label: 'Start date', type: 'date', req: 1 },
     { k: 'end', label: 'End date', type: 'date', req: 1 } ] },
+  target: { title: '🎯 Add target', fields: [
+    { k: 'company', label: 'Company', type: 'text', req: 1 },
+    { k: 'fit', label: 'Fit score (0-100)', type: 'number', ph: '85' },
+    { k: 'notes', label: 'Notes', type: 'area' } ] },
 }[mode];
 const api = (path, body) => fetch(path, { method: body ? 'POST' : 'GET', headers: { 'X-Init': tg.initData, 'content-type': 'application/json' }, body: body && JSON.stringify(body) }).then(async (r) => { if (!r.ok) throw new Error((await r.json().catch(() => ({}))).error || r.status); return r.json(); });
 const h = (s) => String(s).replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
@@ -70,10 +75,11 @@ async function submit(e) {
   if (mode === 'event' && data.end < data.start) { err.textContent = 'End date is before the start date.'; return; }
   const btn = app.querySelector('button'); btn.disabled = true;
   try {
-    await api('/api/' + mode, data);
+    if (mode === 'target') data.event = EV;
+    const r = await api('/api/' + mode, data);
     tg.HapticFeedback?.notificationOccurred('success');
-    app.innerHTML = `<h1>✅ Saved</h1><p class="note" style="margin:8px 0 24px">It's in your chat too.</p><button id="again">${mode === 'lead' ? 'Add another lead' : 'Done'}</button><button class="ghost" id="close">Close</button>`;
-    document.getElementById('again').onclick = () => (mode === 'lead' ? render() : tg.close());
+    app.innerHTML = `<h1>✅ Saved</h1><p class="note" style="margin:8px 0 24px">${h(r.msg || "It's in your chat too.")}</p><button id="again">${mode === 'event' ? 'Done' : mode === 'target' ? 'Add another target' : 'Add another lead'}</button><button class="ghost" id="close">Close</button>`;
+    document.getElementById('again').onclick = () => (mode === 'event' ? tg.close() : render());
     document.getElementById('close').onclick = () => tg.close();
   } catch (x) { err.textContent = 'Failed: ' + x.message; btn.disabled = false; }
 }

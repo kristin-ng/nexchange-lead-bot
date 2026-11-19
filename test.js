@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { createHmac } from 'node:crypto';
-import { mergeTargets, verifyInit, kommoCsv, KOMMO_HEADER, parseTargets, reportPdf, sameCo, parseCsv } from './lib.js';
+import { dedupe, leadKey, mergeTargets, verifyInit, kommoCsv, KOMMO_HEADER, parseTargets, reportPdf, sameCo, parseCsv } from './lib.js';
 const lead = { id: 'a', name: 'Sven', tgHandle: '@sven', position: 'PM', company: 'Solflare', priority: 'High', description: 'group; open', createdAt: '2026-11-16T10:05:00', event: 'Breakpoint 2026' };
 const csv = kommoCsv([lead], 'Kristin');
 const rows = parseCsv(csv);
@@ -14,6 +14,9 @@ assert.equal(pdf.subarray(0, 5).toString(), '%PDF-'); assert.ok(pdf.length > 150
 import { writeFileSync } from 'node:fs'; if (process.env.PDF_OUT) writeFileSync(process.env.PDF_OUT, pdf);
 const m = mergeTargets(t, parseTargets('Solflare,,new note\nBrave,88\n'));
 assert.equal(m.added, 1); assert.equal(m.updated, 1); assert.equal(m.targets.length, 3); assert.equal(m.targets[0].fit, 95); assert.equal(m.targets[0].notes, 'new note');
+assert.equal(dedupe([lead, { ...lead, id: 'b', tgHandle: '@SVEN' }, { ...lead, tgHandle: '', name: 'Ann', company: 'X' }, { ...lead, tgHandle: '', name: 'ann', company: 'x ' }]).length, 2);
+assert.equal(kommoCsv([lead, { ...lead, id: 'z' }], 'K').trim().split('\n').length, 2);       // header + 1 unique row
+assert.equal(parseTargets('Namecheap, 85, hi', true)[0].fit, 85);
 const sign = (fields, tok) => { const str = Object.entries(fields).map(([k, v]) => `${k}=${v}`).sort().join('\n');
   const hash = createHmac('sha256', createHmac('sha256', 'WebAppData').update(tok).digest()).update(str).digest('hex');
   return new URLSearchParams({ ...fields, hash }).toString(); };
