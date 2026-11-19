@@ -251,6 +251,8 @@ bot.on('text', async (ctx) => {
   }
 });
 
+bot.telegram.setMyCommands([{ command: 'add', description: 'Add a lead' }, { command: 'leads', description: 'My leads' },
+  { command: 'event', description: 'Events' }, { command: 'cancel', description: 'Cancel the current form' }]).catch(() => {});
 bot.launch().catch((e) => { console.error('launch failed:', e.message); process.exit(1); });
 console.log(`lead-bot running · responsible user: ${RESPONSIBLE_USER}`);
 process.once('SIGINT', () => bot.stop('SIGINT'));
