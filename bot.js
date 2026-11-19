@@ -27,7 +27,7 @@ const esc = (s) => String(s ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').
 // ---------- bot ----------
 const bot = new Telegraf(BOT_TOKEN);
 const flow = new Map();   // chatId → { kind, step, data }  (one form at a time)
-const menu = Markup.keyboard([[WEBAPP_URL ? Markup.button.webApp('➕ Add Lead', WEBAPP_URL + '/lead') : '➕ Add Lead', '📋 My Leads'], ['📍 Event']]).resize();
+const menu = Markup.keyboard([['➕ Add Lead', '📋 My Leads'], ['📍 Event']]).resize();
 
 bot.use((ctx, next) => {                                   // only the owner may use the bot
   if (!ctx.from) return;
@@ -44,7 +44,11 @@ createServer(async (req, res) => {
   try {
     if (req.method === 'GET' && (path === '/lead' || path === '/event' || path === '/target')) return send(200, FORM, 'text/html; charset=utf-8');
     if (!path.startsWith('/api/')) return send(200, 'ok', 'text/plain');
-    if (!verifyInit(req.headers['x-init'], BOT_TOKEN, db.owner)) return send(401, { error: 'unauthorized' });
+    if (!verifyInit(req.headers['x-init'], BOT_TOKEN, db.owner)) {
+      const why = !req.headers['x-init'] ? 'no Telegram data: open the form from the inline button or menu button' : 'not authorised for this bot';
+      console.warn('401', why);
+      return send(401, { error: why });
+    }
     if (path === '/api/events') return send(200, { active: db.active, events: db.events.filter((e) => !e.completed).map(({ id, name }) => ({ id, name })) });
     let raw = '';
     for await (const c of req) { raw += c; if (raw.length > 1e5) return send(413, { error: 'too large' }); }
@@ -327,6 +331,7 @@ bot.on('text', async (ctx) => {
   }
 });
 
+if (WEBAPP_URL && db.owner) bot.telegram.setChatMenuButton({ chatId: db.owner, menuButton: { type: 'web_app', text: '📝 Add Lead', web_app: { url: WEBAPP_URL + '/lead' } } }).catch((e) => console.warn('menu button:', e.message));
 bot.telegram.setMyCommands([{ command: 'add', description: 'Add a lead' }, { command: 'leads', description: 'My leads' },
   { command: 'event', description: 'Events' }, { command: 'cancel', description: 'Cancel the current form' }]).catch(() => {});
 bot.launch().catch((e) => { console.error('launch failed:', e.message); process.exit(1); });
