@@ -5,7 +5,7 @@ import { readFileSync, writeFileSync, mkdirSync, existsSync } from 'node:fs';
 import { randomBytes } from 'node:crypto';
 import { createServer } from 'node:http';
 import nodemailer from 'nodemailer';
-import { kommoCsv, parseTargets, reportHtml, fitOf, verifyInit } from './lib.js';
+import { kommoCsv, parseTargets, reportPdf, fitOf, mergeTargets, verifyInit } from './lib.js';
 
 const { BOT_TOKEN, OWNER_ID, RESPONSIBLE_USER = 'Me', PORT = 3000 } = process.env;
 const { SMTP_URL, SMTP_FROM, REPORT_EMAIL = 'kristin@nexchange.co.uk' } = process.env;   // SMTP_URL e.g. smtps://user:app-password@smtp.gmail.com
@@ -230,7 +230,12 @@ bot.action(/^eva:(\w+)$/, async (ctx) => {
 bot.action(/^evt:(\w+)$/, async (ctx) => {
   await ctx.answerCbQuery();
   flow.set(ctx.chat.id, { kind: 'targets', data: { id: ctx.match[1] } });
-  return ctx.replyWithHTML('🎯 Upload the target list as a <b>.csv file</b>.\nColumns: <code>company, fit, notes</code> (fit = 0-100 score; header row optional). This replaces any previous list.');
+  return ctx.replyWithHTML('🎯 Upload the target list as a <b>.csv file</b>.\nColumns: <code>company, fit, notes</code> (fit = 0-100 score; header row optional).\nFiles <b>add to</b> the existing list: new companies are appended, matching ones get their fit/notes updated. Upload as many as you like.', Markup.inlineKeyboard([[Markup.button.callback('🗑 Clear all targets', 'evtclr:' + ctx.match[1])]]));
+});
+bot.action(/^evtclr:(\w+)$/, async (ctx) => {
+  await ctx.answerCbQuery();
+  ev(ctx.match[1]).targets = []; save();
+  return ctx.reply('🗑 Targets cleared.');
 });
 bot.on('document', async (ctx) => {
   const f = flow.get(ctx.chat.id);
@@ -239,10 +244,11 @@ bot.on('document', async (ctx) => {
     const url = await ctx.telegram.getFileLink(ctx.message.document.file_id);
     const targets = parseTargets(await (await fetch(url)).text());
     if (!targets.length) return ctx.reply("Couldn't read any companies from that file. Check it has a company column.");
-    ev(f.data.id).targets = targets; save(); flow.delete(ctx.chat.id);
-    const have = db.leads.filter((l) => l.event === f.data.id);
-    const hit = targets.filter((t) => have.some((l) => fitOf(l, [t]))).length;
-    return ctx.replyWithHTML(`🎯 Loaded <b>${targets.length}</b> targets. <b>${hit}</b> already matched by your leads.`);
+    const e = ev(f.data.id), m = mergeTargets(e.targets || [], targets);
+    e.targets = m.targets; save();     // stays in "upload" mode so you can send more files
+    const have = db.leads.filter((l) => l.event === e.id);
+    const hit = m.targets.filter((t) => have.some((l) => fitOf(l, [t]))).length;
+    return ctx.replyWithHTML(`🎯 <b>${m.added}</b> new, <b>${m.updated}</b> updated → <b>${m.targets.length}</b> targets total (${hit} matched by your leads).\nSend another file to add more, or /cancel when done.`);
   } catch (e) { return ctx.reply('Upload failed: ' + e.message); }
 });
 bot.action(/^evk:(\w+)$/, async (ctx) => {
@@ -257,16 +263,16 @@ bot.action(/^evc:(\w+)$/, async (ctx) => {
   const e = ev(ctx.match[1]);
   e.completed = true; if (db.active === e.id) db.active = null; save();
   const ls = db.leads.filter((l) => l.event === e.id);
-  const html = reportHtml(e, ls, RESPONSIBLE_USER);
-  await ctx.replyWithDocument({ source: Buffer.from(html), filename: `${e.name.replace(/\W+/g, '_')}_report.html` },
-    { caption: `🏁 ${e.name} completed. Open the file, then Print → Save as PDF.` });
+  const pdf = await reportPdf(e, ls, RESPONSIBLE_USER);
+  await ctx.replyWithDocument({ source: pdf, filename: `${e.name.replace(/\W+/g, '_')}_report.pdf` },
+    { caption: `🏁 ${e.name} completed.` });
   const csv = Buffer.from(kommoCsv(ls.map((l) => ({ ...l, event: e.name })), RESPONSIBLE_USER));
   await ctx.replyWithDocument({ source: csv, filename: `kommo_${e.name.replace(/\W+/g, '_')}.csv` }, { caption: 'Kommo import file' });
   if (!SMTP_URL) return ctx.reply(`📧 Email not set up (add SMTP_URL) — report was sent here only.`);
   try {
     await nodemailer.createTransport(SMTP_URL).sendMail({ from: SMTP_FROM || REPORT_EMAIL, to: REPORT_EMAIL, subject: `${e.name}: conference report`,
-      text: `Report and Kommo import file for ${e.name} (${e.start} to ${e.end}). Open the HTML and print to PDF.`,
-      attachments: [{ filename: `${e.name.replace(/\W+/g, '_')}_report.html`, content: html }, { filename: `kommo_${e.name.replace(/\W+/g, '_')}.csv`, content: csv }] });
+      text: `Report and Kommo import file for ${e.name} (${e.start} to ${e.end}). `,
+      attachments: [{ filename: `${e.name.replace(/\W+/g, '_')}_report.pdf`, content: pdf }, { filename: `kommo_${e.name.replace(/\W+/g, '_')}.csv`, content: csv }] });
     return ctx.reply(`📧 Emailed to ${REPORT_EMAIL}`);
   } catch (x) { return ctx.reply('📧 Email failed: ' + x.message); }
 });

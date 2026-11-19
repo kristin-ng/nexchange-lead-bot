@@ -59,14 +59,28 @@ export function parseTargets(text) {
 
 const norm = (s) => String(s || '').toLowerCase().replace(/[^a-z0-9]/g, '');
 export const sameCo = (a, b) => { a = norm(a); b = norm(b); return !!a && !!b && (a === b || (Math.min(a.length, b.length) >= 4 && (a.includes(b) || b.includes(a)))); };
+/** Add `incoming` targets onto `existing`: same company (fuzzy) → update fit/notes if given, else append. */
+export function mergeTargets(existing, incoming) {
+  const out = existing.map((t) => ({ ...t })); let added = 0, updated = 0;
+  for (const n of incoming) {
+    const t = out.find((x) => sameCo(x.company, n.company));
+    if (!t) { out.push({ ...n }); added++; continue; }
+    if ((n.fit && n.fit !== t.fit) || (n.notes && n.notes !== t.notes)) updated++;
+    t.fit = n.fit || t.fit; t.notes = n.notes || t.notes;
+  }
+  return { targets: out, added, updated };
+}
 export const fitOf = (lead, targets) => targets.find((t) => sameCo(t.company, lead.company)) || null;
 
-const esc = (s) => String(s ?? '').replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
 const HIGH = 70;   // fit score at/above which a target counts as "high fit"
 export const dayOf = (lead, ev) => Math.max(1, Math.floor((new Date(lead.createdAt) - new Date(ev.start + 'T00:00:00')) / 864e5) + 1);
 
-/** Printable HTML report (open → Print → Save as PDF), modelled on the Breakpoint conference report. */
-export function reportHtml(ev, leads, responsible) {
+import pdfmake from 'pdfmake';
+const font = (f) => new URL(`./node_modules/pdfmake/fonts/Roboto/Roboto-${f}.ttf`, import.meta.url).pathname;
+pdfmake.setFonts({ Roboto: { normal: font('Regular'), bold: font('Medium'), italics: font('Italic'), bolditalics: font('MediumItalic') } });
+
+/** PDF report (Buffer), modelled on the Breakpoint conference report: top line, leads by fit, missed targets, all contacts. */
+export async function reportPdf(ev, leads, responsible) {
   const T = ev.targets || [];
   const by = new Map();                                         // company → leads
   for (const l of leads) { const k = norm(l.company) || 'x' + l.id; by.set(k, [...(by.get(k) || []), l]); }
@@ -83,18 +97,27 @@ export function reportHtml(ev, leads, responsible) {
     (highMet.length ? `${highMet.length} high fit met: ${highMet.map((t) => t.company).join(', ')}. ` : '') +
     (highMissed.length ? `Biggest misses: ${highMissed.slice(0, 5).map((t) => `${t.company} (fit ${t.fit})`).join(', ')}. ` : '') +
     `Priority: ${pr('High')} high, ${pr('Medium')} medium, ${pr('Low')} low.`;
-  const th = (...c) => `<tr>${c.map((x) => `<th>${x}</th>`).join('')}</tr>`;
-  const td = (...c) => `<tr>${c.map((x) => `<td>${x}</td>`).join('')}</tr>`;
-  return `<!doctype html><meta charset="utf-8"><title>${esc(ev.name)} report</title>
-<style>body{font:14px/1.45 system-ui,sans-serif;max-width:900px;margin:32px auto;padding:0 16px;color:#111}h1{margin:0}h2{font-size:12px;letter-spacing:.08em;margin:28px 0 8px;color:#555}
-table{border-collapse:collapse;width:100%}th,td{text-align:left;padding:6px 8px;border-bottom:1px solid #ddd;vertical-align:top}th{font-size:11px;color:#555}.sub{color:#666}</style>
-<h1>${esc(ev.name)}: Conference Report</h1><div class="sub">${esc(ev.start)} to ${esc(ev.end)} · ${esc(responsible)}</div>
-<h2>TOP LINE</h2><p>${esc(top)}</p>
-<h2>LEADS MET (${cos.length}), BY FIT</h2><table>${th('Company', 'Contact', 'Days', 'Fit', 'Where it stands')}${cos.map((c) =>
-    td(esc(c.company), esc(c.ls.map((l) => l.name).join('; ')), c.days.map((d) => 'D' + d).join(' '), c.fit ?? '–', esc(c.ls.map((l) => l.description).filter(Boolean).join(' / ')))).join('')}</table>
-${missed.length ? `<h2>MISSED TARGETS</h2><table>${th('Company', 'Fit', 'Notes')}${missed.map((t) => td(esc(t.company), t.fit, esc(t.notes))).join('')}</table>` : ''}
-<h2>ALL CONTACTS (${leads.length})</h2><table>${th('Company', 'Contact · Role', 'Telegram', 'Priority', 'Fit', 'Day')}${leads.map((l) =>
-    td(esc(l.company), esc(l.name + (l.position ? ' · ' + l.position : '')), esc(l.tgHandle || '–'), esc(l.priority), fitOf(l, T)?.fit ?? '–', 'D' + dayOf(l, ev))).join('')}</table>`;
+  const table = (head, widths, rows) => ({ table: { headerRows: 1, widths, body: [head.map((t) => ({ text: t, style: 'th' })), ...rows.map((r) => r.map(String))] },
+    layout: 'lightHorizontalLines', fontSize: 9, margin: [0, 0, 0, 6] });
+  const h = (t) => ({ text: t, style: 'h', margin: [0, 14, 0, 6] });
+  const doc = {
+    pageMargins: [36, 36, 36, 40], defaultStyle: { font: 'Roboto', fontSize: 10 },
+    styles: { th: { bold: true, fontSize: 8, color: '#555555' }, h: { bold: true, fontSize: 9, color: '#555555', characterSpacing: 1 } },
+    footer: (p, n) => ({ text: `${p} / ${n}`, alignment: 'center', fontSize: 8, color: '#888888' }),
+    content: [
+      { text: `${ev.name}: Conference Report`, fontSize: 20, bold: true },
+      { text: `${ev.start} to ${ev.end} · ${responsible}`, color: '#666666', margin: [0, 2, 0, 0] },
+      h('TOP LINE'), { text: top, lineHeight: 1.25 },
+      h(`LEADS MET (${cos.length}), BY FIT`),
+      table(['Company', 'Contact', 'Days', 'Fit', 'Where it stands'], [85, 100, 40, 28, '*'],
+        cos.map((c) => [c.company, c.ls.map((l) => l.name).join('; '), c.days.map((d) => 'D' + d).join(' '), c.fit ?? '-', c.ls.map((l) => l.description).filter(Boolean).join(' / ')])),
+      ...(missed.length ? [h('MISSED TARGETS'), table(['Company', 'Fit', 'Notes'], [140, 30, '*'], missed.map((t) => [t.company, t.fit, t.notes]))] : []),
+      h(`ALL CONTACTS (${leads.length})`),
+      table(['Company', 'Contact · Role', 'Telegram', 'Priority', 'Fit', 'Day'], [80, '*', 80, 45, 24, 24],
+        leads.map((l) => [l.company, l.name + (l.position ? ' · ' + l.position : ''), l.tgHandle || '-', l.priority, fitOf(l, T)?.fit ?? '-', 'D' + dayOf(l, ev)])),
+    ],
+  };
+  return Buffer.from(await pdfmake.createPdf(doc).getBuffer());
 }
 
 import { createHmac } from 'node:crypto';
