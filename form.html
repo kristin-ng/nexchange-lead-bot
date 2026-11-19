@@ -15,6 +15,7 @@ input:focus,select:focus,textarea:focus{border-bottom:2px solid var(--ac)}textar
 .chips input:checked+span{background:var(--ac);color:var(--act);border-color:var(--ac)}
 button{font:inherit;font-weight:600;border:0;border-radius:10px;padding:14px;width:100%;min-height:48px;background:var(--ac);color:var(--act);margin-top:4px}
 button.ghost{background:var(--card);color:var(--tx);margin-top:10px}button:disabled{opacity:.5}
+.crow{display:flex;gap:8px;align-items:center;margin-bottom:6px}.crow select{width:42%;flex:none}.crow input{flex:1;min-width:0}.crow .x{width:44px;flex:none;background:transparent;color:var(--hint);margin:0;padding:0}
 .err{color:#d93025;margin:8px 0}.note{color:var(--hint);text-align:center;margin-top:48px}
 </style></head><body><main id="app"></main>
 <script>
@@ -23,11 +24,13 @@ const mode = ['event', 'target'].find((m) => location.pathname.replace(/\W/g, ''
 const EV = new URLSearchParams(location.search).get('e');
 const app = document.getElementById('app');
 const PRIO = ['High', 'Medium', 'Low'];
+const CT = [['telegram', 'Telegram'], ['whatsapp', 'WhatsApp'], ['email', 'Email'], ['phone', 'Phone'], ['other', 'Other']];
+const PH = { telegram: '@username', whatsapp: '+44 7700 900123', email: 'name@company.com', phone: '+44 20 7946 0000', other: 'link or handle' };
 const SPEC = {
   lead: { title: '➕ New lead', fields: [
     { k: 'event', label: 'Event', type: 'select', req: 1 },
     { k: 'name', label: 'Name', type: 'text', req: 1 },
-    { k: 'tgHandle', label: 'Telegram handle', type: 'text', ph: '@username' },
+    { k: 'contacts', label: 'Contact', type: 'contacts' },
     { k: 'position', label: 'Position / title', type: 'text' },
     { k: 'company', label: 'Company', type: 'text' },
     { k: 'priority', label: 'Priority', type: 'chips', req: 1 },
@@ -55,10 +58,21 @@ async function render() {
     let c;
     if (f.type === 'select') c = `<select id="${id}">${ev.events.map((e) => `<option value="${e.id}"${e.id === ev.active ? ' selected' : ''}>${h(e.name)}</option>`).join('')}</select>`;
     else if (f.type === 'chips') c = `<div class="chips">${PRIO.map((p) => `<label><input type="radio" name="${f.k}" value="${p}"${p === 'Medium' ? ' checked' : ''}><span>${{ High: '🔴', Medium: '🟡', Low: '🟢' }[p]} ${p}</span></label>`).join('')}</div>`;
+    else if (f.type === 'contacts') c = '<div id="cts"></div><button type="button" class="ghost" id="addc">+ Add another contact method</button>';
     else if (f.type === 'area') c = `<textarea id="${id}" placeholder="${h(f.ph || '')}"></textarea>`;
     else c = `<input id="${id}" type="${f.type}" placeholder="${h(f.ph || '')}" autocomplete="off">`;
     return `<div class="q" data-k="${f.k}"><label class="${r}">${f.label}</label>${c}</div>`;
   }).join('')}<div class="err" id="err"></div><button type="submit">Submit</button></form>`;
+  const cts = document.getElementById('cts');
+  const addRow = () => {
+    const d = document.createElement('div'); d.className = 'crow';
+    d.innerHTML = `<select class="ct">${CT.map(([v, n]) => `<option value="${v}">${n}</option>`).join('')}</select><input class="cv" placeholder="@username" autocomplete="off"><button type="button" class="x" aria-label="Remove">✕</button>`;
+    const sel = d.querySelector('.ct'), inp = d.querySelector('.cv');
+    sel.onchange = () => { inp.placeholder = PH[sel.value]; inp.type = sel.value === 'email' ? 'email' : 'text'; };
+    d.querySelector('.x').onclick = () => d.remove();
+    cts.appendChild(d);
+  };
+  if (cts) { addRow(); document.getElementById('addc').onclick = addRow; }
   app.querySelector('form').onsubmit = submit;
 }
 
@@ -67,6 +81,7 @@ async function submit(e) {
   const data = {}; let bad = 0;
   for (const f of SPEC.fields) {
     const q = app.querySelector(`[data-k="${f.k}"]`);
+    if (f.type === 'contacts') { data.contacts = [...q.querySelectorAll('.crow')].map((r) => ({ type: r.querySelector('.ct').value, value: r.querySelector('.cv').value.trim() })).filter((c) => c.value); continue; }
     data[f.k] = (f.type === 'chips' ? q.querySelector('input:checked')?.value : q.querySelector('input,select,textarea').value.trim()) || '';
     const miss = f.req && !data[f.k]; q.classList.toggle('bad', !!miss); bad += miss ? 1 : 0;
   }

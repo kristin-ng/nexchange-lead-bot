@@ -11,10 +11,42 @@ const kdate = (iso) => {
   return `${p(d.getMonth() + 1)}/${p(d.getDate())}/${d.getFullYear()} ${h}:${p(d.getMinutes())} ${d.getHours() < 12 ? 'AM' : 'PM'}`;
 };
 
-/** Identity of a lead: Telegram handle if there is one, else name + company. */
+export const CONTACT_TYPES = ['telegram', 'whatsapp', 'email', 'phone', 'other'];
+export const ICON = { telegram: '📱', whatsapp: '💬', email: '✉️', phone: '📞', other: '🔗' };
+const tgNorm = (v) => { v = String(v).trim().replace(/^(https?:\/\/)?(www\.)?t(elegram)?\.me\//i, '').replace(/^@/, ''); return v ? '@' + v : ''; };
+/** Sanitise [{type, value}]: known types only, normalised values, no empties or repeats, max 8. */
+export function cleanContacts(arr) {
+  const out = [], seen = new Set();
+  for (const c of Array.isArray(arr) ? arr : []) {
+    const type = CONTACT_TYPES.includes(c?.type) ? c.type : 'other';
+    let v = String(c?.value ?? '').trim().slice(0, 100);
+    if (type === 'telegram') v = tgNorm(v); else if (type === 'email') v = v.toLowerCase();
+    if (!v || seen.has(type + v.toLowerCase())) continue;
+    seen.add(type + v.toLowerCase()); out.push({ type, value: v });
+  }
+  return out.slice(0, 8);
+}
+/** Free text → contacts. One per line / comma: "telegram @x", "email a@b.co", "+44 7…" (type auto-detected when omitted). */
+export function parseContacts(text) {
+  return cleanContacts(String(text).split(/[\n;,]+/).map((p) => p.trim()).filter(Boolean).map((p) => {
+    const m = p.match(/^(telegram|tg|whatsapp|wa|email|mail|phone|tel|other)\s*[:\s]\s*(.+)$/i);
+    if (m) { const t = m[1].toLowerCase(); return { type: { tg: 'telegram', wa: 'whatsapp', mail: 'email', tel: 'phone' }[t] || t, value: m[2] }; }
+    if (/^@|t\.me\//i.test(p)) return { type: 'telegram', value: p };
+    if (/^\S+@\S+\.\S+$/.test(p)) return { type: 'email', value: p };
+    if (/^\+?[\d\s().-]{6,}$/.test(p)) return { type: 'whatsapp', value: p };
+    return { type: 'other', value: p };
+  }));
+}
+/** A lead's contacts; leads saved before this feature only have tgHandle. */
+export const contactsOf = (l) => (l.contacts ? l.contacts : l.tgHandle ? [{ type: 'telegram', value: l.tgHandle }] : []);
+export const contactsText = (l) => contactsOf(l).map((c) => `${c.type}: ${c.value}`).join(', ');
+
+/** Identity of a lead: first telegram / email / phone, else name + company. */
 export const leadKey = (l) => {
-  const h = String(l.tgHandle || '').toLowerCase().replace(/^@|^.*t\.me\//g, '').trim();
-  return h || String(l.name || '').toLowerCase().replace(/[^a-z0-9]/g, '') + '|' + String(l.company || '').toLowerCase().replace(/[^a-z0-9]/g, '');
+  const cs = contactsOf(l);
+  const c = ['telegram', 'email', 'whatsapp', 'phone'].map((t) => cs.find((x) => x.type === t)).find(Boolean);
+  if (c) return c.type + ':' + (c.type === 'whatsapp' || c.type === 'phone' ? c.value.replace(/\D/g, '') : c.value.toLowerCase().replace(/^@/, ''));
+  return String(l.name || '').toLowerCase().replace(/[^a-z0-9]/g, '') + '|' + String(l.company || '').toLowerCase().replace(/[^a-z0-9]/g, '');
 };
 export const dedupe = (leads) => { const seen = new Set(); return leads.filter((l) => !seen.has(leadKey(l)) && seen.add(leadKey(l))); };
 
@@ -22,11 +54,14 @@ export const dedupe = (leads) => { const seen = new Set(); return leads.filter((
 export function kommoCsv(leads, responsible) {
   const rows = dedupe(leads).map((l) => {
     const r = Array(KOMMO_HEADER.length).fill('');
-    const notes = [l.description, l.priority && `Priority: ${l.priority}`, l.tgHandle && `Telegram: ${l.tgHandle}`].filter(Boolean);
+    const notes = [l.description, l.priority && `Priority: ${l.priority}`, contactsOf(l).length && `Contacts: ${contactsText(l)}`].filter(Boolean);
     r[0] = l.company || l.name; r[2] = responsible; r[3] = kdate(l.createdAt); r[4] = responsible;
     r[5] = (l.event || '').replace(/,/g, ' ');            // Kommo splits tags on commas
     notes.forEach((n, i) => { r[6 + i] = n; });
-    r[11] = 'Outreached'; r[12] = l.name; r[13] = l.company; r[14] = l.position; r[29] = l.tgHandle;
+    r[11] = 'Outreached'; r[12] = l.name; r[13] = l.company; r[14] = l.position;
+    // Kommo columns: phone → Work phone, whatsapp → Other phone, email → Work email, telegram → Other IM (several values: comma-joined)
+    const put = (col, t) => { r[col] = contactsOf(l).filter((c) => c.type === t).map((c) => c.value).join(', '); };
+    put(17, 'phone'); put(20, 'whatsapp'); put(21, 'email'); put(29, 'telegram');
     return r;
   });
   return [KOMMO_HEADER, ...rows].map((r) => r.map(q).join(';')).join('\n') + '\n';
@@ -120,8 +155,8 @@ export async function reportPdf(ev, leads, responsible) {
         cos.map((c) => [c.company, c.ls.map((l) => l.name).join('; '), c.days.map((d) => 'D' + d).join(' '), c.fit ?? '-', c.ls.map((l) => l.description).filter(Boolean).join(' / ')])),
       ...(missed.length ? [h('MISSED TARGETS'), table(['Company', 'Fit', 'Notes'], [140, 30, '*'], missed.map((t) => [t.company, t.fit, t.notes]))] : []),
       h(`ALL CONTACTS (${leads.length})`),
-      table(['Company', 'Contact · Role', 'Telegram', 'Priority', 'Fit', 'Day'], [80, '*', 80, 45, 24, 24],
-        leads.map((l) => [l.company, l.name + (l.position ? ' · ' + l.position : ''), l.tgHandle || '-', l.priority, fitOf(l, T)?.fit ?? '-', 'D' + dayOf(l, ev)])),
+      table(['Company', 'Contact · Role', 'Contact info', 'Priority', 'Fit', 'Day'], [70, '*', 110, 42, 22, 22],
+        leads.map((l) => [l.company, l.name + (l.position ? ' · ' + l.position : ''), contactsOf(l).map((c) => c.value).join(', ') || '-', l.priority, fitOf(l, T)?.fit ?? '-', 'D' + dayOf(l, ev)])),
     ],
   };
   return Buffer.from(await pdfmake.createPdf(doc).getBuffer());

@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { createHmac } from 'node:crypto';
-import { dedupe, leadKey, mergeTargets, verifyInit, kommoCsv, KOMMO_HEADER, parseTargets, reportPdf, sameCo, parseCsv } from './lib.js';
+import { cleanContacts, parseContacts, dedupe, leadKey, mergeTargets, verifyInit, kommoCsv, KOMMO_HEADER, parseTargets, reportPdf, sameCo, parseCsv } from './lib.js';
 const lead = { id: 'a', name: 'Sven', tgHandle: '@sven', position: 'PM', company: 'Solflare', priority: 'High', description: 'group; open', createdAt: '2026-11-16T10:05:00', event: 'Breakpoint 2026' };
 const csv = kommoCsv([lead], 'Kristin');
 const rows = parseCsv(csv);
@@ -17,6 +17,12 @@ assert.equal(m.added, 1); assert.equal(m.updated, 1); assert.equal(m.targets.len
 assert.equal(dedupe([lead, { ...lead, id: 'b', tgHandle: '@SVEN' }, { ...lead, tgHandle: '', name: 'Ann', company: 'X' }, { ...lead, tgHandle: '', name: 'ann', company: 'x ' }]).length, 2);
 assert.equal(kommoCsv([lead, { ...lead, id: 'z' }], 'K').trim().split('\n').length, 2);       // header + 1 unique row
 assert.equal(parseTargets('Namecheap, 85, hi', true)[0].fit, 85);
+assert.deepEqual(parseContacts('@Bob, Bob@Co.com, whatsapp +44 7700 900123, t.me/x'), [{ type: 'telegram', value: '@Bob' }, { type: 'email', value: 'bob@co.com' }, { type: 'whatsapp', value: '+44 7700 900123' }, { type: 'telegram', value: '@x' }]);
+assert.equal(cleanContacts([{ type: 'telegram', value: 'a' }, { type: 'telegram', value: '@A' }, { type: 'zz', value: 'q' }, { type: 'email', value: '' }]).length, 2);
+const nl = { ...lead, tgHandle: undefined, contacts: [{ type: 'telegram', value: '@sven' }, { type: 'email', value: 's@x.co' }, { type: 'whatsapp', value: '+441' }, { type: 'phone', value: '+442' }] };
+const kr = parseCsv(kommoCsv([nl], 'K'))[1];
+assert.equal(kr[29], '@sven'); assert.equal(kr[21], 's@x.co'); assert.equal(kr[20], '+441'); assert.equal(kr[17], '+442'); assert.ok(kr.some((c) => c.startsWith('Contacts: ')));
+assert.equal(dedupe([lead, nl]).length, 1);      // legacy tgHandle lead and new contacts lead are the same person
 const sign = (fields, tok) => { const str = Object.entries(fields).map(([k, v]) => `${k}=${v}`).sort().join('\n');
   const hash = createHmac('sha256', createHmac('sha256', 'WebAppData').update(tok).digest()).update(str).digest('hex');
   return new URLSearchParams({ ...fields, hash }).toString(); };

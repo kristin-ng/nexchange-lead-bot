@@ -5,7 +5,7 @@ import { readFileSync, writeFileSync, mkdirSync, existsSync } from 'node:fs';
 import { randomBytes } from 'node:crypto';
 import { createServer } from 'node:http';
 import nodemailer from 'nodemailer';
-import { kommoCsv, parseTargets, reportPdf, fitOf, mergeTargets, leadKey, dedupe, verifyInit } from './lib.js';
+import { kommoCsv, parseTargets, reportPdf, fitOf, mergeTargets, leadKey, dedupe, cleanContacts, parseContacts, contactsOf, ICON, verifyInit } from './lib.js';
 
 const { BOT_TOKEN, OWNER_ID, RESPONSIBLE_USER = 'Me', PORT = 3000 } = process.env;
 const { SMTP_URL, SMTP_FROM, REPORT_EMAIL = 'kristin@nexchange.co.uk' } = process.env;   // SMTP_URL e.g. smtps://user:app-password@smtp.gmail.com
@@ -37,7 +37,6 @@ bot.use((ctx, next) => {                                   // only the owner may
 // ---------- one-page forms (Telegram Mini App) ----------
 const FORM = readFileSync(new URL('./form.html', import.meta.url), 'utf8');
 const clip = (v, n = 500) => String(v ?? '').trim().slice(0, n);
-const handle = (t) => (t && !t.startsWith('@') ? '@' + t.replace(/^.*t\.me\//, '') : t);
 createServer(async (req, res) => {
   const path = req.url.split('?')[0];
   const send = (code, body, type = 'application/json') => { res.writeHead(code, { 'content-type': type }); res.end(typeof body === 'string' ? body : JSON.stringify(body)); };
@@ -56,7 +55,7 @@ createServer(async (req, res) => {
     if (path === '/api/lead') {
       if (!clip(d.name)) return send(400, { error: 'name required' });
       if (!ev(d.event)) return send(400, { error: 'unknown event' });
-      const lead = { id: id(), createdAt: new Date().toISOString(), event: d.event, name: clip(d.name), tgHandle: handle(clip(d.tgHandle, 64)),
+      const lead = { id: id(), createdAt: new Date().toISOString(), event: d.event, name: clip(d.name), contacts: cleanContacts(d.contacts),
         position: clip(d.position), company: clip(d.company), priority: ['High', 'Medium', 'Low'].includes(d.priority) ? d.priority : 'Medium', description: clip(d.description, 2000) };
       const dup = dupOf(lead);
       if (dup) return send(409, { error: `already added: ${dup.name}${dup.company ? ' (' + dup.company + ')' : ''}. Edit it in My Leads.` });
@@ -94,7 +93,7 @@ const dupOf = (lead) => db.leads.find((l) => l.event === lead.event && leadKey(l
 // ---------- Add lead (interactive form) ----------
 const LEAD_STEPS = [
   ['name', "👤 Lead's <b>name</b>?"],
-  ['tgHandle', '📱 <b>Telegram handle</b>? (@username)', true],
+  ['contacts', '📱 <b>Contact</b>? @telegram, email, or phone/WhatsApp (several: separate with commas)', true],
   ['position', '💼 <b>Position / title</b>?', true],
   ['company', '🏢 <b>Company</b>?', true],
   ['priority', '🔥 <b>Priority</b>?'],
@@ -148,8 +147,8 @@ bot.action(/^fp:(High|Medium|Low)$/, async (ctx) => {
 // ---------- My leads (list, view, update) ----------
 const PAGE = 8;
 const card = (l) =>
-  `👤 <b>${esc(l.name)}</b>\n📱 ${esc(l.tgHandle || '—')}\n💼 ${esc(l.position || '—')}\n🏢 ${esc(l.company || '—')}\n🔥 ${l.priority}\n📝 ${esc(l.description || '—')}\n📍 ${esc(evName(l.event) || '—')}`;
-const FIELDS = { name: 'Name', tgHandle: 'Telegram', position: 'Position', company: 'Company', description: 'Notes' };
+  `👤 <b>${esc(l.name)}</b>\n${contactsOf(l).map((c) => `${ICON[c.type]} ${esc(c.value)}`).join('\n') || '📱 —'}\n💼 ${esc(l.position || '—')}\n🏢 ${esc(l.company || '—')}\n🔥 ${l.priority}\n📝 ${esc(l.description || '—')}\n📍 ${esc(evName(l.event) || '—')}`;
+const FIELDS = { name: 'Name', contacts: 'Contacts', position: 'Position', company: 'Company', description: 'Notes' };
 const leadKb = (l) => Markup.inlineKeyboard([
   ['High', 'Medium', 'Low'].map((p) => Markup.button.callback(({ High: '🔴', Medium: '🟡', Low: '🟢' })[p] + (l.priority === p ? '✅' : ''), `lp:${l.id}:${p}`)),
   Object.entries(FIELDS).map(([k, label]) => Markup.button.callback('✏️ ' + label, `le:${l.id}:${k}`)),
@@ -194,7 +193,9 @@ bot.action(/^le:(\w+):(\w+)$/, async (ctx) => {
   const l = leadOf(ctx.match[1]);
   if (!l || !FIELDS[ctx.match[2]]) return;
   flow.set(ctx.chat.id, { kind: 'edit', data: { id: l.id, field: ctx.match[2] } });
-  return ctx.replyWithHTML(`New <b>${FIELDS[ctx.match[2]]}</b> for ${esc(l.name)}? (send <code>-</code> to clear)`);
+  return ctx.replyWithHTML(ctx.match[2] === 'contacts'
+    ? `New <b>contacts</b> for ${esc(l.name)}? Replaces the current ones. One per line or comma-separated, e.g. <code>@handle, name@co.com, whatsapp +44 7700 900123</code> (send <code>-</code> to clear)`
+    : `New <b>${FIELDS[ctx.match[2]]}</b> for ${esc(l.name)}? (send <code>-</code> to clear)`);
 });
 bot.action(/^ld:(\w+)$/, async (ctx) => {
   await ctx.answerCbQuery();
@@ -309,14 +310,16 @@ bot.on('text', async (ctx) => {
   if (f.kind === 'lead') {
     const [key, , optional] = LEAD_STEPS[f.step];
     if (key === 'priority') return ctx.reply('Tap one of the priority buttons 👆');
-    f.data[key] = key === 'tgHandle' && !text.startsWith('@') ? '@' + text.replace(/^.*t\.me\//, '') : text;
+    f.data[key] = key === 'contacts' ? parseContacts(text) : text;
     return nextStep(ctx, f);
   }
   if (f.kind === 'edit') {
     const l = leadOf(f.data.id);
     flow.delete(ctx.chat.id);
     if (!l) return ctx.reply('Lead not found.');
-    l[f.data.field] = text === '-' ? '' : text; save();
+    if (f.data.field === 'contacts') { l.contacts = text === '-' ? [] : parseContacts(text); delete l.tgHandle; }
+    else l[f.data.field] = text === '-' ? '' : text;
+    save();
     return ctx.replyWithHTML(`✅ Updated.\n\n${card(l)}`, leadKb(l));
   }
   if (f.kind === 'event') {
