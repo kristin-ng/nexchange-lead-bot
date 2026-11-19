@@ -4,9 +4,11 @@ import { Telegraf, Markup } from 'telegraf';
 import { readFileSync, writeFileSync, mkdirSync, existsSync } from 'node:fs';
 import { randomBytes } from 'node:crypto';
 import { createServer } from 'node:http';
+import nodemailer from 'nodemailer';
 import { kommoCsv, parseTargets, reportHtml, fitOf, verifyInit } from './lib.js';
 
 const { BOT_TOKEN, OWNER_ID, RESPONSIBLE_USER = 'Me', PORT = 3000 } = process.env;
+const { SMTP_URL, SMTP_FROM, REPORT_EMAIL = 'kristin@nexchange.co.uk' } = process.env;   // SMTP_URL e.g. smtps://user:app-password@smtp.gmail.com
 const WEBAPP_URL = (process.env.WEBAPP_URL || '').replace(/\/$/, '');   // public https URL of this service → enables the one-page forms
 if (!BOT_TOKEN) { console.error('Set BOT_TOKEN in lead-bot/.env'); process.exit(1); }
 
@@ -255,10 +257,18 @@ bot.action(/^evc:(\w+)$/, async (ctx) => {
   const e = ev(ctx.match[1]);
   e.completed = true; if (db.active === e.id) db.active = null; save();
   const ls = db.leads.filter((l) => l.event === e.id);
-  await ctx.replyWithDocument({ source: Buffer.from(reportHtml(e, ls, RESPONSIBLE_USER)), filename: `${e.name.replace(/\W+/g, '_')}_report.html` },
+  const html = reportHtml(e, ls, RESPONSIBLE_USER);
+  await ctx.replyWithDocument({ source: Buffer.from(html), filename: `${e.name.replace(/\W+/g, '_')}_report.html` },
     { caption: `🏁 ${e.name} completed. Open the file, then Print → Save as PDF.` });
-  return ctx.replyWithDocument({ source: Buffer.from(kommoCsv(ls.map((l) => ({ ...l, event: e.name })), RESPONSIBLE_USER)), filename: `kommo_${e.name.replace(/\W+/g, '_')}.csv` },
-    { caption: 'Kommo import file' });
+  const csv = Buffer.from(kommoCsv(ls.map((l) => ({ ...l, event: e.name })), RESPONSIBLE_USER));
+  await ctx.replyWithDocument({ source: csv, filename: `kommo_${e.name.replace(/\W+/g, '_')}.csv` }, { caption: 'Kommo import file' });
+  if (!SMTP_URL) return ctx.reply(`📧 Email not set up (add SMTP_URL) — report was sent here only.`);
+  try {
+    await nodemailer.createTransport(SMTP_URL).sendMail({ from: SMTP_FROM || REPORT_EMAIL, to: REPORT_EMAIL, subject: `${e.name}: conference report`,
+      text: `Report and Kommo import file for ${e.name} (${e.start} to ${e.end}). Open the HTML and print to PDF.`,
+      attachments: [{ filename: `${e.name.replace(/\W+/g, '_')}_report.html`, content: html }, { filename: `kommo_${e.name.replace(/\W+/g, '_')}.csv`, content: csv }] });
+    return ctx.reply(`📧 Emailed to ${REPORT_EMAIL}`);
+  } catch (x) { return ctx.reply('📧 Email failed: ' + x.message); }
 });
 
 // ---------- free text drives the active form ----------
