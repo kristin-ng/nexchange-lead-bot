@@ -53,7 +53,7 @@ export const leadKey = (l) => {
 };
 export const dedupe = (leads) => { const seen = new Set(); return leads.filter((l) => !seen.has(leadKey(l)) && seen.add(leadKey(l))); };
 
-/** Kommo import CSV (semicolon-delimited, same columns as import_example_leads_beta). Tag = event name, stage = Outreached. */
+/** Kommo import CSV (semicolon-delimited, same columns as import_example_leads_beta). Tag = event name, stage = Outreach sent. */
 export function kommoCsv(leads, responsible) {
   const rows = dedupe(leads).map((l) => {
     const r = Array(KOMMO_HEADER.length).fill('');
@@ -64,7 +64,7 @@ export function kommoCsv(leads, responsible) {
     r[0] = l.company || l.name; r[2] = responsible; r[3] = kdate(l.createdAt); r[4] = responsible;
     r[5] = kommoTag(l.event);                                // tag = event name (no emoji / commas)
     r[6] = note;
-    r[11] = 'Outreached'; r[12] = l.name; r[13] = l.company; r[14] = l.position;
+    r[11] = 'Outreach sent'; r[12] = l.name; r[13] = l.company; r[14] = l.position;
     // Kommo columns: phone → Work phone, whatsapp → Other phone, email → Work email, telegram → Other IM (several values: comma-joined)
     const put = (col, t) => { r[col] = contactsOf(l).filter((c) => c.type === t).map((c) => c.value).join(', '); };
     put(17, 'phone'); put(20, 'whatsapp'); put(21, 'email'); put(29, 'telegram');

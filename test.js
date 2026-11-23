@@ -5,7 +5,7 @@ const lead = { id: 'a', name: 'Sven', tgHandle: '@sven', position: 'PM', company
 const csv = kommoCsv([lead], 'Kristin');
 const rows = parseCsv(csv);
 assert.equal(rows[0].length, 30); assert.equal(rows[1].length, 30); assert.deepEqual(rows[0], KOMMO_HEADER);
-assert.equal(rows[1][5], 'Breakpoint 2026'); assert.equal(rows[1][11], 'Outreached'); assert.equal(rows[1][2], 'Kristin');
+assert.equal(rows[1][5], 'Breakpoint 2026'); assert.equal(rows[1][11], 'Outreach sent'); assert.equal(rows[1][2], 'Kristin');
 assert.equal(rows[1][3], '11/16/2026 10:05 AM'); assert.equal(rows[1][6], 'Priority: High | group; open'); assert.equal(rows[1][7], '');
 const t = parseTargets('Company,Fit,Notes\nSolflare,95,wallet\n"Phantom, Inc",98,\n');
 assert.deepEqual(t.map((x) => x.fit), [95, 98]); assert.ok(sameCo('Solflare Wallet', 'solflare'));

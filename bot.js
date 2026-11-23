@@ -1,5 +1,5 @@
 // Personal sales-lead bot: Add Lead (form) · My Leads (view/update) · Event (add, targets, report).
-// Storage: data/store.json. Export per event → Kommo import CSV (stage Outreached, tag = event, responsible = you).
+// Storage: data/store.json. Export per event → Kommo import CSV (stage Outreach sent, tag = event, responsible = you).
 import { Telegraf, Markup } from 'telegraf';
 import { readFileSync, writeFileSync, mkdirSync, existsSync } from 'node:fs';
 import { randomBytes } from 'node:crypto';
@@ -279,7 +279,7 @@ bot.action(/^evk:(\w+)$/, async (ctx) => {
   const e = ev(ctx.match[1]), ls = db.leads.filter((l) => l.event === e.id);
   if (!ls.length) return ctx.reply('No leads in this event yet.');
   return ctx.replyWithDocument({ source: Buffer.from(kommoCsv(ls.map((l) => ({ ...l, event: e.name })), RESPONSIBLE_USER)), filename: `kommo_${e.name.replace(/\W+/g, '_')}.csv` },
-    { caption: `${ls.length} leads · stage Outreached · tag "${e.name}" · responsible ${RESPONSIBLE_USER}` });
+    { caption: `${ls.length} leads · stage Outreach sent · tag "${e.name}" · responsible ${RESPONSIBLE_USER}` });
 });
 bot.action(/^evc:(\w+)$/, async (ctx) => {
   await ctx.answerCbQuery();
