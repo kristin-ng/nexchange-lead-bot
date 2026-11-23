@@ -5,7 +5,10 @@ export const KOMMO_HEADER = ['Lead title', 'Lead sale', 'Responsible user', 'Cre
   'Work email (contact)', 'Private email (contact)', 'Other email (contact)', 'ICQ (contact)', 'Jabber (contact)',
   'Google Talk (contact)', 'Skype (contact)', 'MSN (contact)', 'Other IM (contact)'];
 
-const q = (v) => { v = String(v ?? ''); return /[;"\n\r]/.test(v) ? `"${v.replace(/"/g, '""')}"` : v; };
+// Kommo's importer breaks on line breaks inside a cell and drops tags with emoji: flatten cells, clean tags.
+const flat = (v) => String(v ?? '').replace(/\s*[\r\n]+\s*/g, ' ').trim();
+export const kommoTag = (s) => flat(s).replace(/[^\p{L}\p{N} _.\-]/gu, '').replace(/\s+/g, ' ').trim() || flat(s).replace(/,/g, ' ');
+const q = (v) => { v = flat(v); return /[;"\n\r]/.test(v) ? `"${v.replace(/"/g, '""')}"` : v; };
 const kdate = (iso) => {
   const d = new Date(iso), p = (n) => String(n).padStart(2, '0'), h = d.getHours() % 12 || 12;
   return `${p(d.getMonth() + 1)}/${p(d.getDate())}/${d.getFullYear()} ${h}:${p(d.getMinutes())} ${d.getHours() < 12 ? 'AM' : 'PM'}`;
@@ -54,10 +57,13 @@ export const dedupe = (leads) => { const seen = new Set(); return leads.filter((
 export function kommoCsv(leads, responsible) {
   const rows = dedupe(leads).map((l) => {
     const r = Array(KOMMO_HEADER.length).fill('');
-    const notes = [l.description, l.priority && `Priority: ${l.priority}`, contactsOf(l).length && `Contacts: ${contactsText(l)}`].filter(Boolean);
+    // ONE note (priority first). Contacts are only repeated in it when the columns can't hold them all.
+    const cs = contactsOf(l);
+    const extra = cs.some((c) => c.type === 'other') || CONTACT_TYPES.some((t) => cs.filter((c) => c.type === t).length > 1);
+    const note = [l.priority && `Priority: ${l.priority}`, flat(l.description), extra && `Contacts: ${contactsText(l)}`].filter(Boolean).join(' | ');
     r[0] = l.company || l.name; r[2] = responsible; r[3] = kdate(l.createdAt); r[4] = responsible;
-    r[5] = (l.event || '').replace(/,/g, ' ');            // Kommo splits tags on commas
-    notes.forEach((n, i) => { r[6 + i] = n; });
+    r[5] = kommoTag(l.event);                                // tag = event name (no emoji / commas)
+    r[6] = note;
     r[11] = 'Outreached'; r[12] = l.name; r[13] = l.company; r[14] = l.position;
     // Kommo columns: phone → Work phone, whatsapp → Other phone, email → Work email, telegram → Other IM (several values: comma-joined)
     const put = (col, t) => { r[col] = contactsOf(l).filter((c) => c.type === t).map((c) => c.value).join(', '); };
