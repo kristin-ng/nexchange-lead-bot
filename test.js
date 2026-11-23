@@ -24,9 +24,9 @@ const kr = parseCsv(kommoCsv([nl], 'K'))[1];
 assert.equal(kr[29], '@sven'); assert.equal(kr[21], 's@x.co'); assert.equal(kr[20], '+441'); assert.equal(kr[17], '+442'); assert.ok(!kr[6].includes('Contacts:'));      // all fit in columns → not repeated
 assert.ok(parseCsv(kommoCsv([{ ...nl, contacts: [...nl.contacts, { type: 'other', value: 'x.com/s' }] }], 'K'))[1][6].includes('Contacts:'));
 assert.equal(dedupe([lead, nl]).length, 1);      // legacy tgHandle lead and new contacts lead are the same person
-// multi-line notes and emoji in the event name must not break the import
+// multi-line notes and emoji in the event name are kept and must not break the import
 const messy = parseCsv(kommoCsv([{ ...lead, description: 'line1\nline2', event: 'ssf26🇸🇬' }], 'K'));
-assert.equal(messy.length, 2); assert.equal(messy[1].length, 30); assert.equal(messy[1][5], 'ssf26'); assert.equal(messy[1][6], 'Priority: High | line1 line2');
+assert.equal(messy.length, 2); assert.equal(messy[1].length, 30); assert.equal(messy[1][5], 'ssf26🇸🇬'); assert.equal(messy[1][6], 'Priority: High | line1 line2');
 assert.ok(!kommoCsv([{ ...lead, description: 'a\nb' }], 'K').slice(0, -1).split('\n').slice(1).some((x) => x === 'b'));
 const sign = (fields, tok) => { const str = Object.entries(fields).map(([k, v]) => `${k}=${v}`).sort().join('\n');
   const hash = createHmac('sha256', createHmac('sha256', 'WebAppData').update(tok).digest()).update(str).digest('hex');

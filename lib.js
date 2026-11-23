@@ -5,9 +5,9 @@ export const KOMMO_HEADER = ['Lead title', 'Lead sale', 'Responsible user', 'Cre
   'Work email (contact)', 'Private email (contact)', 'Other email (contact)', 'ICQ (contact)', 'Jabber (contact)',
   'Google Talk (contact)', 'Skype (contact)', 'MSN (contact)', 'Other IM (contact)'];
 
-// Kommo's importer breaks on line breaks inside a cell and drops tags with emoji: flatten cells, clean tags.
+// Kommo's importer breaks on line breaks inside a cell: flatten every cell. Tags can't contain commas.
 const flat = (v) => String(v ?? '').replace(/\s*[\r\n]+\s*/g, ' ').trim();
-export const kommoTag = (s) => flat(s).replace(/[^\p{L}\p{N} _.\-]/gu, '').replace(/\s+/g, ' ').trim() || flat(s).replace(/,/g, ' ');
+export const kommoTag = (s) => flat(s).replace(/,/g, ' ').replace(/\s+/g, ' ').trim();   // emoji kept; commas would split the tag
 const q = (v) => { v = flat(v); return /[;"\n\r]/.test(v) ? `"${v.replace(/"/g, '""')}"` : v; };
 const kdate = (iso) => {
   const d = new Date(iso), p = (n) => String(n).padStart(2, '0'), h = d.getHours() % 12 || 12;
