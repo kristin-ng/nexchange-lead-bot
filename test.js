@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { createHmac } from 'node:crypto';
-import { cleanContacts, parseContacts, dedupe, leadKey, mergeTargets, verifyInit, kommoCsv, KOMMO_HEADER, parseTargets, reportPdf, sameCo, parseCsv } from './lib.js';
+import { cleanContacts, parseContacts, dedupe, leadKey, mergeTargets, verifyInit, kommoCsv, KOMMO_HEADER, parseTargets, reportPdf, sameCo, parseCsv, dueDaily, dailyReport } from './lib.js';
 const lead = { id: 'a', name: 'Sven', tgHandle: '@sven', position: 'PM', company: 'Solflare', priority: 'High', description: 'group; open', createdAt: '2026-11-16T10:05:00', event: 'Breakpoint 2026' };
 const csv = kommoCsv([lead], 'Kristin');
 const rows = parseCsv(csv);
@@ -37,4 +37,21 @@ assert.ok(!verifyInit(sign(f, 'T'), 'T', 43, 1500));          // not the owner
 assert.ok(!verifyInit(sign(f, 'X'), 'T', 42, 1500));          // wrong signature
 assert.ok(!verifyInit(sign(f, 'T'), 'T', 42, 1000 + 86401));  // expired
 assert.ok(!verifyInit('', 'T', 42));
+// daily reminder at 22:00, report for the finished day at midnight, each once
+process.env.TZ = 'Asia/Singapore';
+const at = (s) => new Date(s + '+08:00');
+const sent = { reminded: '2026-11-15', reported: '2026-11-15' };
+assert.deepEqual(dueDaily(at('2026-11-16T21:59:00'), sent), { remind: false, report: null });
+assert.deepEqual(dueDaily(at('2026-11-16T22:00:00'), sent), { remind: true, report: null });
+assert.deepEqual(dueDaily(at('2026-11-16T22:01:00'), { ...sent, reminded: '2026-11-16' }), { remind: false, report: null });
+assert.deepEqual(dueDaily(at('2026-11-17T00:00:00'), sent), { remind: false, report: '2026-11-16' });
+assert.equal(dueDaily(at('2026-11-17T09:00:00'), { reported: '2026-11-16' }).report, null);
+assert.equal(dueDaily(at('2026-12-01T00:00:00'), { reported: '2026-11-29' }).report, '2026-11-30');
+const dl = (iso, x = {}) => ({ name: 'A<b>', company: 'Solflare', priority: 'Low', event: 'e', createdAt: at(iso).toISOString(), ...x });
+const evs = [{ id: 'e', name: 'BP', targets: t }];
+const rep = dailyReport('2026-11-16', [dl('2026-11-16T00:00:00'), dl('2026-11-16T23:59:59', { name: 'Zed', priority: 'High' }), dl('2026-11-17T00:00:00', { name: 'Next' })], evs);
+assert.ok(rep.includes('<b>2</b> leads') && rep.includes('A&lt;b&gt;') && rep.includes('fit 95') && !rep.includes('Next') && rep.indexOf('Zed') < rep.indexOf('A&lt;'));
+assert.ok(dailyReport('2026-11-18', [], evs).includes('No leads'));
+const big = dailyReport('2026-11-16', Array(200).fill(dl('2026-11-16T12:00:00')), evs);
+assert.ok(big.length < 4096 && /…and \d+ more/.test(big));
 console.log('ok');

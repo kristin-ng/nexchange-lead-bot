@@ -5,8 +5,9 @@ import { readFileSync, writeFileSync, mkdirSync, existsSync } from 'node:fs';
 import { randomBytes } from 'node:crypto';
 import { createServer } from 'node:http';
 import nodemailer from 'nodemailer';
-import { kommoCsv, parseTargets, reportPdf, fitOf, mergeTargets, leadKey, dedupe, cleanContacts, parseContacts, contactsOf, ICON, verifyInit } from './lib.js';
+import { kommoCsv, parseTargets, reportPdf, fitOf, mergeTargets, leadKey, dedupe, cleanContacts, parseContacts, contactsOf, ICON, verifyInit, dueDaily, dailyReport, dayBefore, localDay } from './lib.js';
 
+process.env.TZ ||= 'Asia/Shanghai';   // servers run on UTC; reminder, daily report and CSV dates should follow your clock
 const { BOT_TOKEN, OWNER_ID, RESPONSIBLE_USER = 'Me', PORT = 3000 } = process.env;
 const { SMTP_URL, SMTP_FROM, REPORT_EMAIL = 'kristin@nexchange.co.uk' } = process.env;   // SMTP_URL e.g. smtps://user:app-password@smtp.gmail.com
 const WEBAPP_URL = (process.env.WEBAPP_URL || '').replace(/\/$/, '');   // public https URL of this service → enables the one-page forms
@@ -340,6 +341,26 @@ bot.on('text', async (ctx) => {
 if (WEBAPP_URL && db.owner) bot.telegram.setChatMenuButton({ chatId: db.owner, menuButton: { type: 'web_app', text: '📝 Add Lead', web_app: { url: WEBAPP_URL + '/lead' } } }).catch((e) => console.warn('menu button:', e.message));
 bot.telegram.setMyCommands([{ command: 'add', description: 'Add a lead' }, { command: 'leads', description: 'My leads' },
   { command: 'event', description: 'Events' }, { command: 'cancel', description: 'Cancel the current form' }]).catch(() => {});
+
+// ---------- daily: 22:00 reminder, midnight report ----------
+db.daily ??= { reported: dayBefore(Date.now()) };          // first run: don't report the day before this feature existed
+async function dailyTick() {
+  try {
+    if (!db.owner) return;
+    const due = dueDaily(Date.now(), db.daily);            // marked as sent only after success, so a failed send retries next minute
+    if (due.report) {
+      await bot.telegram.sendMessage(db.owner, dailyReport(due.report, db.leads, db.events), { parse_mode: 'HTML' });
+      db.daily.reported = due.report; save();
+    }
+    if (due.remind) {
+      const today = localDay(Date.now()), n = db.leads.filter((l) => localDay(l.createdAt) === today).length;
+      await bot.telegram.sendMessage(db.owner, `⏰ Finish logging today's leads. ${n} logged so far. Your daily report comes at midnight.`, menu);
+      db.daily.reminded = today; save();
+    }
+  } catch (e) { console.error('daily:', e.message); }
+  finally { setTimeout(dailyTick, 60_000); }
+}
+dailyTick();
 bot.launch().catch((e) => { console.error('launch failed:', e.message); process.exit(1); });
 console.log(`lead-bot running · responsible user: ${RESPONSIBLE_USER}`);
 process.once('SIGINT', () => bot.stop('SIGINT'));
