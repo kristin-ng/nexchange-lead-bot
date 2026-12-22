@@ -123,6 +123,38 @@ export const fitOf = (lead, targets) => targets.find((t) => sameCo(t.company, le
 const HIGH = 70;   // fit score at/above which a target counts as "high fit"
 export const dayOf = (lead, ev) => Math.max(1, Math.floor((new Date(lead.createdAt) - new Date(ev.start + 'T00:00:00')) / 864e5) + 1);
 
+// ---------- daily reminder + report ----------
+export const REMIND_HOUR = 22;
+export const localDay = (d) => new Date(d).toLocaleDateString('sv');   // YYYY-MM-DD in the process timezone (TZ)
+export const dayBefore = (now) => { const d = new Date(now); return localDay(new Date(d.getFullYear(), d.getMonth(), d.getDate() - 1)); };
+/** What to send now. Yesterday's report goes out at midnight, or at the next tick if the bot was down; older days are skipped. */
+export const dueDaily = (now, sent) => ({
+  remind: new Date(now).getHours() >= REMIND_HOUR && sent.reminded !== localDay(now),
+  report: sent.reported === dayBefore(now) ? null : dayBefore(now),
+});
+/** Telegram HTML summary of the leads logged on `day` (YYYY-MM-DD), High priority first, kept under Telegram's 4096-char limit. */
+export function dailyReport(day, leads, events) {
+  const h = (s) => String(s ?? '').slice(0, 80).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+  const P = ['High', 'Medium', 'Low'], DOT = { High: '🔴', Medium: '🟡', Low: '🟢' };
+  const ls = leads.filter((l) => localDay(l.createdAt) === day).sort((a, b) => P.indexOf(a.priority) - P.indexOf(b.priority));
+  const title = `📊 <b>Daily report · ${day}</b>\n`;
+  if (!ls.length) return title + 'No leads logged.';
+  const lines = [title + `👥 <b>${ls.length}</b> lead${ls.length === 1 ? '' : 's'} · ${P.map((p) => `${DOT[p]} ${ls.filter((l) => l.priority === p).length}`).join(' · ')}`];
+  let shown = 0, size = lines[0].length;
+  outer: for (const eid of new Set(ls.map((l) => l.event))) {
+    const e = events.find((x) => x.id === eid);
+    let head = `\n📍 <b>${h(e?.name || 'No event')}</b>\n`;
+    for (const l of ls.filter((x) => x.event === eid)) {
+      const fit = fitOf(l, e?.targets || [])?.fit;
+      const line = `${head}${DOT[l.priority] || '•'} ${h(l.name)}${l.company ? ' · ' + h(l.company) : ''}${fit ? ` · 🎯 fit ${fit}` : ''}`;
+      if (size + line.length > 3900) break outer;
+      lines.push(line); size += line.length + 1; shown++; head = '';
+    }
+  }
+  if (shown < ls.length) lines.push(`\n…and ${ls.length - shown} more in 📋 My Leads`);
+  return lines.join('\n');
+}
+
 import pdfmake from 'pdfmake';
 const font = (f) => new URL(`./node_modules/pdfmake/fonts/Roboto/Roboto-${f}.ttf`, import.meta.url).pathname;
 pdfmake.setFonts({ Roboto: { normal: font('Regular'), bold: font('Medium'), italics: font('Italic'), bolditalics: font('MediumItalic') } });
