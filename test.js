@@ -59,4 +59,11 @@ assert.ok(dealFromForm({ volume: 'lots' }).error); assert.ok(dealFromForm({ volu
 assert.equal(dealFromForm({ volume: '5k' }).deal.margin, 0.35);                // default 35 bps
 assert.equal(dealFromForm({ volume: '5k', margin: '20' }).deal.margin, 0.2);   // typed one wins
 assert.equal(dealFromForm({ volume: '9m', margin: '' }, saved).deal.margin, 0.4);
+import { editLead } from './lib.js';
+const old = { id: 'o', name: 'Old', tgHandle: '@old', priority: 'High' };
+const same = { ...old };
+editLead(same, { name: 'Old', position: '', company: '', description: '', priority: 'High', contacts: [{ type: 'telegram', value: '@old' }] });
+assert.deepEqual(same, old);                                   // saving without changes writes nothing
+editLead(same, { name: '  ', company: 'Acme' });
+assert.deepEqual(same, { ...old, company: 'Acme' });           // a blank name is ignored
 console.log('ok');

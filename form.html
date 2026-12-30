@@ -20,7 +20,7 @@ button.ghost{background:var(--card);color:var(--tx);margin-top:10px}button:disab
 </style></head><body><main id="app"></main>
 <script>
 const tg = Telegram.WebApp; tg.ready(); tg.expand();
-const mode = ['event', 'target', 'deal'].find((m) => location.pathname.replace(/\W/g, '') === m) || 'lead';
+const mode = ['event', 'target', 'deal', 'edit'].find((m) => location.pathname.replace(/\W/g, '') === m) || 'lead';
 const EV = new URLSearchParams(location.search).get('e');
 const app = document.getElementById('app');
 const PRIO = ['High', 'Medium', 'Low'];
@@ -37,6 +37,13 @@ const DEAL = [
   { k: 'days', label: 'Could go live in', type: 'chips', opts: [[30, '1 month'], [90, '3 months'], [180, '6 months+']], val: 90 } ];
 const SPEC = {
   deal: { title: '💰 Deal', fields: DEAL },
+  edit: { title: '✏️ Edit lead', fields: [
+    { k: 'name', label: 'Name', type: 'text', req: 1 },
+    { k: 'contacts', label: 'Contact', type: 'contacts' },
+    { k: 'position', label: 'Position / title', type: 'text' },
+    { k: 'company', label: 'Company', type: 'text' },
+    { k: 'priority', label: 'Priority', type: 'chips', req: 1, opts: PRIO.map((p) => [p, { High: '🔴', Medium: '🟡', Low: '🟢' }[p] + ' ' + p]) },
+    { k: 'description', label: 'Notes', type: 'area' } ] },
   lead: { title: '➕ New lead', fields: [
     { k: 'event', label: 'Event', type: 'select', req: 1 },
     { k: 'name', label: 'Name', type: 'text', req: 1 },
@@ -75,6 +82,11 @@ async function render() {
       if (f.type === 'chips') f.val = f.k === 'share' ? 100 : r.deal[f.k];
     }
   }
+  let saved;
+  if (mode === 'edit') {
+    try { saved = await api('/api/edit?l=' + encodeURIComponent(LEAD_ID)); } catch (e) { app.innerHTML = `<p class="note">Couldn't load (${h(e.message)}).</p>`; return; }
+    SPEC.fields.find((f) => f.k === 'priority').val = saved.priority;
+  }
   app.innerHTML = `<h1>${title}</h1><form novalidate>${SPEC.fields.map((f) => {
     const r = f.req ? ' req' : '', id = 'f_' + f.k;
     let c;
@@ -94,7 +106,14 @@ async function render() {
     d.querySelector('.x').onclick = () => d.remove();
     cts.appendChild(d);
   };
-  if (cts) { addRow(); document.getElementById('addc').onclick = addRow; }
+  if (cts) {
+    document.getElementById('addc').onclick = addRow;
+    for (const c of saved?.contacts.length ? saved.contacts : [null]) {
+      addRow();
+      if (c) { const row = cts.lastElementChild; row.querySelector('.ct').value = c.type; row.querySelector('.cv').value = c.value; }
+    }
+  }
+  if (saved) for (const k of ['name', 'position', 'company', 'description']) document.getElementById('f_' + k).value = saved[k];
   const margin = document.getElementById('f_margin');
   if (margin) margin.value = ev.deal ? +(ev.deal.margin * 100).toFixed(2) : ev.bps;   // filled in, type over to change
   const form = app.querySelector('form');
@@ -123,11 +142,11 @@ async function submit(e) {
   const btn = app.querySelector('button'); btn.disabled = true;
   try {
     if (mode === 'target') data.event = EV;
-    if (mode === 'deal') data.lead = LEAD_ID;
+    if (mode === 'deal' || mode === 'edit') data.lead = LEAD_ID;
     const r = await api('/api/' + mode, data);
     tg.HapticFeedback?.notificationOccurred('success');
-    app.innerHTML = `<h1>✅ Saved</h1><p class="note" style="margin:8px 0 24px">${h(r.msg || "It's in your chat too.")}</p><button id="again">${mode === 'event' || mode === 'deal' ? 'Done' : mode === 'target' ? 'Add another target' : 'Add another lead'}</button><button class="ghost" id="close">Close</button>`;
-    document.getElementById('again').onclick = () => (mode === 'event' || mode === 'deal' ? tg.close() : render());
+    app.innerHTML = `<h1>✅ Saved</h1><p class="note" style="margin:8px 0 24px">${h(r.msg || "It's in your chat too.")}</p><button id="again">${mode === 'event' || mode === 'deal' || mode === 'edit' ? 'Done' : mode === 'target' ? 'Add another target' : 'Add another lead'}</button><button class="ghost" id="close">Close</button>`;
+    document.getElementById('again').onclick = () => (mode === 'event' || mode === 'deal' || mode === 'edit' ? tg.close() : render());
     document.getElementById('close').onclick = () => tg.close();
   } catch (x) { err.textContent = 'Failed: ' + x.message; btn.disabled = false; }
 }

@@ -241,6 +241,20 @@ export async function textPdf(text) {
     content: [{ text: title, fontSize: 14, bold: true, margin: [0, 0, 0, 10] }, { text: rest.join('\n') }] }).getBuffer());
 }
 
+/** Apply the edit form to a lead: only fields that actually changed are written, so untouched data stays byte-for-byte. */
+export function editLead(l, d) {
+  for (const k of ['name', 'position', 'company', 'description', 'priority']) {
+    if (typeof d[k] !== 'string') continue;
+    const v = d[k].trim().slice(0, 4096);
+    if ((k === 'name' && !v) || (k === 'priority' && !['High', 'Medium', 'Low'].includes(v))) continue;
+    if (v !== String(l[k] ?? '').trim().replace(/\r\n/g, '\n')) l[k] = v;
+  }
+  if (Array.isArray(d.contacts)) {
+    const next = cleanContacts(d.contacts);
+    if (JSON.stringify(next) !== JSON.stringify(cleanContacts(contactsOf(l)))) { l.contacts = next; delete l.tgHandle; }
+  }
+}
+
 import { createHmac } from 'node:crypto';
 /** Validate Telegram Mini App initData (HMAC, per core.telegram.org/bots/webapps) and that it's from `ownerId`. */
 export function verifyInit(initData, token, ownerId, now = Date.now() / 1000) {

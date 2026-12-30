@@ -6,7 +6,7 @@ import { randomBytes } from 'node:crypto';
 import { createServer } from 'node:http';
 import nodemailer from 'nodemailer';
 import { kommoCsv, parseTargets, reportPdf, fitOf, mergeTargets, leadKey, dedupe, cleanContacts, parseContacts, contactsOf, ICON, verifyInit,
-  parseDeal, dealFromForm, DEF_BPS, textPdf, STAGES, worth, usd, defaults, funnel, funnelText } from './lib.js';
+  parseDeal, dealFromForm, DEF_BPS, textPdf, editLead, STAGES, worth, usd, defaults, funnel, funnelText } from './lib.js';
 
 const { BOT_TOKEN, OWNER_ID, RESPONSIBLE_USER = 'Me', PORT = 3000 } = process.env;
 const { SMTP_URL, SMTP_FROM, REPORT_EMAIL = 'kristin@nexchange.co.uk' } = process.env;   // SMTP_URL e.g. smtps://user:app-password@smtp.gmail.com
@@ -43,7 +43,7 @@ createServer(async (req, res) => {
   const path = req.url.split('?')[0];
   const send = (code, body, type = 'application/json') => { res.writeHead(code, { 'content-type': type }); res.end(typeof body === 'string' ? body : JSON.stringify(body)); };
   try {
-    if (req.method === 'GET' && (path === '/lead' || path === '/event' || path === '/target' || path === '/deal')) return send(200, FORM, 'text/html; charset=utf-8');
+    if (req.method === 'GET' && (path === '/lead' || path === '/event' || path === '/target' || path === '/deal' || path === '/edit')) return send(200, FORM, 'text/html; charset=utf-8');
     if (!path.startsWith('/api/')) return send(200, 'ok', 'text/plain');
     if (!verifyInit(req.headers['x-init'], BOT_TOKEN, db.owner)) {
       const why = !req.headers['x-init'] ? 'no Telegram data: open the form from the inline button or menu button' : 'not authorised for this bot';
@@ -54,6 +54,10 @@ createServer(async (req, res) => {
     if (path === '/api/deal' && req.method === 'GET') {
       const l = leadOf(new URL(req.url, 'http://x').searchParams.get('l'));
       return l ? send(200, { name: l.name, deal: l.deal || null, bps: DEF_BPS }) : send(404, { error: 'lead not found' });
+    }
+    if (path === '/api/edit' && req.method === 'GET') {
+      const l = leadOf(new URL(req.url, 'http://x').searchParams.get('l'));
+      return l ? send(200, { name: l.name, contacts: contactsOf(l), position: l.position || '', company: l.company || '', priority: l.priority, description: l.description || '' }) : send(404, { error: 'lead not found' });
     }
     let raw = '';
     for await (const c of req) { raw += c; if (raw.length > 1e5) return send(413, { error: 'too large' }); }
@@ -79,6 +83,13 @@ createServer(async (req, res) => {
       if (error || !deal) return send(400, { error: error || 'enter their volume or users' });
       l.deal = deal; save();
       await bot.telegram.sendMessage(db.owner, `✅ Deal saved.\n\n${card(l)}`, { parse_mode: 'HTML', ...leadKb(l) });
+      return send(200, { ok: true });
+    }
+    if (path === '/api/edit') {
+      const l = leadOf(d.lead);
+      if (!l) return send(404, { error: 'lead not found' });
+      editLead(l, d); save();
+      await bot.telegram.sendMessage(db.owner, `✅ Updated.\n\n${card(l)}`, { parse_mode: 'HTML', ...leadKb(l) });
       return send(200, { ok: true });
     }
     if (path === '/api/event') {
@@ -178,7 +189,8 @@ const card = (l) =>
 const FIELDS = { name: 'Name', contacts: 'Contacts', position: 'Position', company: 'Company', description: 'Notes' };
 const leadKb = (l) => Markup.inlineKeyboard([
   ['High', 'Medium', 'Low'].map((p) => Markup.button.callback(({ High: '🔴', Medium: '🟡', Low: '🟢' })[p] + (l.priority === p ? '✅' : ''), `lp:${l.id}:${p}`)),
-  Object.entries(FIELDS).map(([k, label]) => Markup.button.callback('✏️ ' + label, `le:${l.id}:${k}`)),
+  WEBAPP_URL ? [Markup.button.webApp('✏️ Edit', `${WEBAPP_URL}/edit?l=${l.id}`)]
+    : Object.entries(FIELDS).map(([k, label]) => Markup.button.callback('✏️ ' + label, `le:${l.id}:${k}`)),   // chat fallback without the web forms
   [WEBAPP_URL ? Markup.button.webApp('💰 Deal', `${WEBAPP_URL}/deal?l=${l.id}`) : Markup.button.callback('💰 Deal', `le:${l.id}:deal`), ...[['won', '🏆 Won'], ['lost', '❌ Lost']].map(([s, t]) => Markup.button.callback(t + (l.status === s ? ' ✅' : ''), `ls:${l.id}:${s}`))],
   ...(l.deal && !l.status ? STAGES.map(([p, t]) => [Markup.button.callback(`${l.deal.prob === p ? '✅ ' : ''}${t} ${p}%`, `ps:${l.id}:${p}`)]) : []),
   [Markup.button.callback('🗑 Delete', `ld:${l.id}`), Markup.button.callback('⬅️ List', 'll:0:' + (l.event || '*'))],
