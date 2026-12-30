@@ -1,11 +1,12 @@
 // Personal sales-lead bot: Add Lead (form) · My Leads (view/update) · Event (add, targets, report).
 // Storage: data/store.json. Export per event → Kommo import CSV (stage Outreach sent, tag = event, responsible = you).
 import { Telegraf, Markup } from 'telegraf';
-import { readFileSync, writeFileSync, mkdirSync, existsSync } from 'node:fs';
+import { readFileSync, writeFileSync, mkdirSync, existsSync, copyFileSync, renameSync } from 'node:fs';
 import { randomBytes } from 'node:crypto';
 import { createServer } from 'node:http';
 import nodemailer from 'nodemailer';
-import { kommoCsv, parseTargets, reportPdf, fitOf, mergeTargets, leadKey, dedupe, cleanContacts, parseContacts, contactsOf, ICON, verifyInit } from './lib.js';
+import { kommoCsv, parseTargets, reportPdf, fitOf, mergeTargets, leadKey, dedupe, cleanContacts, parseContacts, contactsOf, ICON, verifyInit,
+  parseDeal, dealFromForm, DEF_BPS, textPdf, STAGES, worth, usd, defaults, funnel, funnelText } from './lib.js';
 
 const { BOT_TOKEN, OWNER_ID, RESPONSIBLE_USER = 'Me', PORT = 3000 } = process.env;
 const { SMTP_URL, SMTP_FROM, REPORT_EMAIL = 'kristin@nexchange.co.uk' } = process.env;   // SMTP_URL e.g. smtps://user:app-password@smtp.gmail.com
@@ -16,9 +17,10 @@ if (!BOT_TOKEN) { console.error('Set BOT_TOKEN in lead-bot/.env'); process.exit(
 const DIR = process.env.DATA_DIR || new URL('./data', import.meta.url).pathname;   // on Railway: point at the volume
 mkdirSync(DIR, { recursive: true });
 const FILE = `${DIR}/store.json`;
+if (existsSync(FILE) && !existsSync(`${DIR}/store.pre-deals.json`)) copyFileSync(FILE, `${DIR}/store.pre-deals.json`);   // one-time safety copy
 const db = existsSync(FILE) ? JSON.parse(readFileSync(FILE, 'utf8')) : { owner: null, active: null, events: [], leads: [] };
 if (OWNER_ID) db.owner = Number(OWNER_ID);
-const save = () => writeFileSync(FILE, JSON.stringify(db, null, 1));
+const save = () => { writeFileSync(FILE + '.tmp', JSON.stringify(db, null, 1)); renameSync(FILE + '.tmp', FILE); };   // a crash mid-write can't truncate the store
 const id = () => randomBytes(4).toString('hex');
 const ev = (eid) => db.events.find((e) => e.id === eid);
 const evName = (eid) => ev(eid)?.name || '';
@@ -27,7 +29,7 @@ const esc = (s) => String(s ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').
 // ---------- bot ----------
 const bot = new Telegraf(BOT_TOKEN);
 const flow = new Map();   // chatId → { kind, step, data }  (one form at a time)
-const menu = Markup.keyboard([['➕ Add Lead', '📋 My Leads'], ['📍 Event']]).resize();
+const menu = Markup.keyboard([['➕ Add Lead', '📋 My Leads'], ['📍 Event', '📈 Funnel', '📄 Daily report']]).resize();
 
 bot.use((ctx, next) => {                                   // only the owner may use the bot
   if (!ctx.from) return;
@@ -41,14 +43,18 @@ createServer(async (req, res) => {
   const path = req.url.split('?')[0];
   const send = (code, body, type = 'application/json') => { res.writeHead(code, { 'content-type': type }); res.end(typeof body === 'string' ? body : JSON.stringify(body)); };
   try {
-    if (req.method === 'GET' && (path === '/lead' || path === '/event' || path === '/target')) return send(200, FORM, 'text/html; charset=utf-8');
+    if (req.method === 'GET' && (path === '/lead' || path === '/event' || path === '/target' || path === '/deal')) return send(200, FORM, 'text/html; charset=utf-8');
     if (!path.startsWith('/api/')) return send(200, 'ok', 'text/plain');
     if (!verifyInit(req.headers['x-init'], BOT_TOKEN, db.owner)) {
       const why = !req.headers['x-init'] ? 'no Telegram data: open the form from the inline button or menu button' : 'not authorised for this bot';
       console.warn('401', why);
       return send(401, { error: why });
     }
-    if (path === '/api/events') return send(200, { active: db.active, events: db.events.filter((e) => !e.completed).map(({ id, name }) => ({ id, name })) });
+    if (path === '/api/events') return send(200, { active: db.active, bps: DEF_BPS, events: db.events.filter((e) => !e.completed).map(({ id, name }) => ({ id, name })) });
+    if (path === '/api/deal' && req.method === 'GET') {
+      const l = leadOf(new URL(req.url, 'http://x').searchParams.get('l'));
+      return l ? send(200, { name: l.name, deal: l.deal || null, bps: DEF_BPS }) : send(404, { error: 'lead not found' });
+    }
     let raw = '';
     for await (const c of req) { raw += c; if (raw.length > 1e5) return send(413, { error: 'too large' }); }
     const d = JSON.parse(raw || '{}');
@@ -57,10 +63,22 @@ createServer(async (req, res) => {
       if (!ev(d.event)) return send(400, { error: 'unknown event' });
       const lead = { id: id(), createdAt: new Date().toISOString(), event: d.event, name: clip(d.name), contacts: cleanContacts(d.contacts),
         position: clip(d.position), company: clip(d.company), priority: ['High', 'Medium', 'Low'].includes(d.priority) ? d.priority : 'Medium', description: clip(d.description, 2000) };
+      const { deal, error } = dealFromForm(d, undefined);
+      if (error) return send(400, { error });
+      if (deal) lead.deal = deal;
       const dup = dupOf(lead);
       if (dup) return send(409, { error: `already added: ${dup.name}${dup.company ? ' (' + dup.company + ')' : ''}. Edit it in My Leads.` });
       db.leads.push(lead); db.active = lead.event; save();
       await bot.telegram.sendMessage(db.owner, `✅ Saved.\n\n${card(lead)}`, { parse_mode: 'HTML', ...leadKb(lead) });
+      return send(200, { ok: true });
+    }
+    if (path === '/api/deal') {
+      const l = leadOf(d.lead);
+      if (!l) return send(404, { error: 'lead not found' });
+      const { deal, error } = dealFromForm(d, l.deal);
+      if (error || !deal) return send(400, { error: error || 'enter their volume or users' });
+      l.deal = deal; save();
+      await bot.telegram.sendMessage(db.owner, `✅ Deal saved.\n\n${card(l)}`, { parse_mode: 'HTML', ...leadKb(l) });
       return send(200, { ok: true });
     }
     if (path === '/api/event') {
@@ -149,12 +167,20 @@ bot.action(/^fp:(High|Medium|Low)$/, async (ctx) => {
 
 // ---------- My leads (list, view, update) ----------
 const PAGE = 8;
+const dealLine = (l) => {
+  const status = l.status === 'won' ? ' · 🏆 WON' : l.status === 'lost' ? ' · ❌ LOST' : '';
+  if (!l.deal) return '💰 no deal yet' + status;
+  const d = l.deal, def = defaults(db.leads);
+  return `💰 ${usd(d.volume)}/mo × ${+(d.margin * 100).toFixed(2)} bps = ${usd(worth(d))}/mo · ${d.prob === undefined ? def.prob + '% (default)' : d.prob + '%'} · ${d.days ?? def.days}d${status}`;
+};
 const card = (l) =>
-  `👤 <b>${esc(l.name)}</b>\n${contactsOf(l).map((c) => `${ICON[c.type]} ${esc(c.value)}`).join('\n') || '📱 —'}\n💼 ${esc(l.position || '—')}\n🏢 ${esc(l.company || '—')}\n🔥 ${l.priority}\n📝 ${esc(l.description || '—')}\n📍 ${esc(evName(l.event) || '—')}`;
+  `👤 <b>${esc(l.name)}</b>\n${contactsOf(l).map((c) => `${ICON[c.type]} ${esc(c.value)}`).join('\n') || '📱 —'}\n💼 ${esc(l.position || '—')}\n🏢 ${esc(l.company || '—')}\n🔥 ${l.priority}\n📝 ${esc(l.description || '—')}\n📍 ${esc(evName(l.event) || '—')}\n${dealLine(l)}`;
 const FIELDS = { name: 'Name', contacts: 'Contacts', position: 'Position', company: 'Company', description: 'Notes' };
 const leadKb = (l) => Markup.inlineKeyboard([
   ['High', 'Medium', 'Low'].map((p) => Markup.button.callback(({ High: '🔴', Medium: '🟡', Low: '🟢' })[p] + (l.priority === p ? '✅' : ''), `lp:${l.id}:${p}`)),
   Object.entries(FIELDS).map(([k, label]) => Markup.button.callback('✏️ ' + label, `le:${l.id}:${k}`)),
+  [WEBAPP_URL ? Markup.button.webApp('💰 Deal', `${WEBAPP_URL}/deal?l=${l.id}`) : Markup.button.callback('💰 Deal', `le:${l.id}:deal`), ...[['won', '🏆 Won'], ['lost', '❌ Lost']].map(([s, t]) => Markup.button.callback(t + (l.status === s ? ' ✅' : ''), `ls:${l.id}:${s}`))],
+  ...(l.deal && !l.status ? STAGES.map(([p, t]) => [Markup.button.callback(`${l.deal.prob === p ? '✅ ' : ''}${t} ${p}%`, `ps:${l.id}:${p}`)]) : []),
   [Markup.button.callback('🗑 Delete', `ld:${l.id}`), Markup.button.callback('⬅️ List', 'll:0:' + (l.event || '*'))],
 ]);
 
@@ -194,11 +220,28 @@ bot.action(/^lp:(\w+):(High|Medium|Low)$/, async (ctx) => {
 bot.action(/^le:(\w+):(\w+)$/, async (ctx) => {
   await ctx.answerCbQuery();
   const l = leadOf(ctx.match[1]);
-  if (!l || !FIELDS[ctx.match[2]]) return;
+  if (!l || !(FIELDS[ctx.match[2]] || ctx.match[2] === 'deal')) return;
   flow.set(ctx.chat.id, { kind: 'edit', data: { id: l.id, field: ctx.match[2] } });
+  if (ctx.match[2] === 'deal') return ctx.replyWithHTML(`💰 Deal for ${esc(l.name)}: <code>monthly volume USD, margin bps, close probability %, days to close</code>\ne.g. <code>500k</code> (margin ${DEF_BPS} bps) or <code>500k 25 30 60</code>. Only volume is required (send <code>-</code> to remove the deal).`);
   return ctx.replyWithHTML(ctx.match[2] === 'contacts'
     ? `New <b>contacts</b> for ${esc(l.name)}? Replaces the current ones. One per line or comma-separated, e.g. <code>@handle, name@co.com, whatsapp +44 7700 900123</code> (send <code>-</code> to clear)`
     : `New <b>${FIELDS[ctx.match[2]]}</b> for ${esc(l.name)}? (send <code>-</code> to clear)`);
+});
+bot.action(/^ps:(\w+):(\d+)$/, async (ctx) => {
+  await ctx.answerCbQuery();
+  const l = leadOf(ctx.match[1]);
+  if (!l?.deal) return;
+  l.deal.prob = Number(ctx.match[2]); save();
+  try { await ctx.editMessageText(card(l), { parse_mode: 'HTML', ...leadKb(l) }); } catch {}
+});
+bot.action(/^ls:(\w+):(won|lost)$/, async (ctx) => {
+  await ctx.answerCbQuery();
+  const l = leadOf(ctx.match[1]);
+  if (!l) return;
+  if (l.status === ctx.match[2]) { delete l.status; delete l.closedAt; }          // tap again to reopen
+  else { l.status = ctx.match[2]; l.closedAt = new Date().toISOString(); }
+  save();
+  try { await ctx.editMessageText(card(l), { parse_mode: 'HTML', ...leadKb(l) }); } catch {}
 });
 bot.action(/^ld:(\w+)$/, async (ctx) => {
   await ctx.answerCbQuery();
@@ -286,7 +329,7 @@ bot.action(/^evc:(\w+)$/, async (ctx) => {
   const e = ev(ctx.match[1]);
   e.completed = true; if (db.active === e.id) db.active = null; save();
   const ls = db.leads.filter((l) => l.event === e.id);
-  const pdf = await reportPdf(e, ls, RESPONSIBLE_USER);
+  const pdf = await reportPdf(e, ls, RESPONSIBLE_USER, db.leads);
   await ctx.replyWithDocument({ source: pdf, filename: `${e.name.replace(/\W+/g, '_')}_report.pdf` },
     { caption: `🏁 ${e.name} completed.` });
   const csv = Buffer.from(kommoCsv(ls.map((l) => ({ ...l, event: e.name })), RESPONSIBLE_USER));
@@ -299,6 +342,45 @@ bot.action(/^evc:(\w+)$/, async (ctx) => {
     return ctx.reply(`📧 Emailed to ${REPORT_EMAIL}`);
   } catch (x) { return ctx.reply('📧 Email failed: ' + x.message); }
 });
+
+// ---------- Funnel and daily report ----------
+const today = () => new Date().toISOString().slice(0, 10);   // UTC
+const showFunnel = (ctx) => ctx.replyWithHTML(['📈 <b>Funnel</b>', `<b>All</b>: ${funnelText(funnel(db.leads))}`,
+  ...db.events.map((e) => [e, db.leads.filter((l) => l.event === e.id)]).filter(([, ls]) => ls.some((l) => l.deal))
+    .map(([e, ls]) => `<b>${esc(e.name)}</b>: ${funnelText(funnel(ls, db.leads))}`)].join('\n\n'));
+bot.hears('📈 Funnel', showFunnel);
+bot.command('funnel', showFunnel);
+
+function dailyText(notes) {
+  const day = today(), e = ev(db.active), fresh = db.leads.filter((l) => l.createdAt.startsWith(day));
+  const won = db.leads.filter((l) => l.status === 'won' && l.closedAt.startsWith(day));
+  return [`Daily report ${day} (UTC)${e ? ' · ' + e.name : ''} · ${RESPONSIBLE_USER}`,
+    `Today: ${fresh.length} new contacts, ${fresh.filter((l) => l.deal).length} new deals, ${won.length} won`,
+    `Funnel: ${funnelText(funnel(db.leads))}`,
+    ...(fresh.length ? ['', 'New contacts:', ...fresh.map((l) => `- ${l.name}${l.company ? ' (' + l.company + ')' : ''} [${l.priority}]${l.deal ? ' ' + usd(worth(l.deal)) + '/mo' : ''}${l.description ? ': ' + l.description : ''}`)] : []),
+    ...(notes ? ['', 'Notes:', notes] : [])].join('\n');
+}
+async function sendDaily(notes) {
+  const day = today();
+  await bot.telegram.sendDocument(db.owner, { source: await textPdf(dailyText(notes)), filename: `daily_${day}.pdf` },
+    { caption: `📄 Daily report ${day}. Forward it before 23:59 UTC, then tap Mark sent. To add notes: /daily your notes`,
+      ...Markup.inlineKeyboard([[Markup.button.callback('✅ Mark sent', `dsent:${day}`)]]) });
+}
+bot.hears('📄 Daily report', () => sendDaily(''));
+bot.command('daily', (ctx) => sendDaily(ctx.message.text.replace(/^\/daily(@\w+)?\s*/, '')));
+bot.action(/^dsent:([\d-]+)$/, async (ctx) => {
+  await ctx.answerCbQuery('Marked as sent');
+  db.lastDaily = ctx.match[1]; save();
+  try { await ctx.editMessageReplyMarkup(); } catch {}
+});
+// From 21:00 UTC on event days, send the PDF unasked unless today's is already marked sent.
+// ponytail: event dates only, not travel days around them. Add travel dates to the event if you need those.
+setInterval(() => {
+  const day = today();
+  if (!db.owner || new Date().getUTCHours() < 21 || db.lastDaily === day || db.reminded === day) return;
+  if (!db.events.some((e) => !e.completed && e.start <= day && day <= e.end)) return;
+  sendDaily('').then(() => { db.reminded = day; save(); }).catch((e) => console.warn('daily:', e.message));
+}, 10 * 60e3);
 
 // ---------- free text drives the active form ----------
 const DATE = /^(\d{4})-(\d{2})-(\d{2})$/;
@@ -318,9 +400,11 @@ bot.on('text', async (ctx) => {
   }
   if (f.kind === 'edit') {
     const l = leadOf(f.data.id);
+    if (l && f.data.field === 'deal' && text !== '-' && !parseDeal(text)) return ctx.reply('Try e.g. 500k, or 500k 25 30 60 (volume, margin bps, probability %, days), or /cancel.');
     flow.delete(ctx.chat.id);
     if (!l) return ctx.reply('Lead not found.');
-    if (f.data.field === 'contacts') { l.contacts = text === '-' ? [] : parseContacts(text); delete l.tgHandle; }
+    if (f.data.field === 'deal') { if (text === '-') delete l.deal; else l.deal = parseDeal(text); }
+    else if (f.data.field === 'contacts') { l.contacts = text === '-' ? [] : parseContacts(text); delete l.tgHandle; }
     else l[f.data.field] = text === '-' ? '' : text;
     save();
     return ctx.replyWithHTML(`✅ Updated.\n\n${card(l)}`, leadKb(l));
@@ -339,7 +423,8 @@ bot.on('text', async (ctx) => {
 
 if (WEBAPP_URL && db.owner) bot.telegram.setChatMenuButton({ chatId: db.owner, menuButton: { type: 'web_app', text: '📝 Add Lead', web_app: { url: WEBAPP_URL + '/lead' } } }).catch((e) => console.warn('menu button:', e.message));
 bot.telegram.setMyCommands([{ command: 'add', description: 'Add a lead' }, { command: 'leads', description: 'My leads' },
-  { command: 'event', description: 'Events' }, { command: 'cancel', description: 'Cancel the current form' }]).catch(() => {});
+  { command: 'event', description: 'Events' },
+  { command: 'funnel', description: 'Deal funnel and expected revenue' }, { command: 'daily', description: 'Daily report PDF (add notes after it)' }, { command: 'cancel', description: 'Cancel the current form' }]).catch(() => {});
 bot.launch().catch((e) => { console.error('launch failed:', e.message); process.exit(1); });
 console.log(`lead-bot running · responsible user: ${RESPONSIBLE_USER}`);
 process.once('SIGINT', () => bot.stop('SIGINT'));

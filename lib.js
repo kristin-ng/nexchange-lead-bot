@@ -120,6 +120,71 @@ export function mergeTargets(existing, incoming) {
 }
 export const fitOf = (lead, targets) => targets.find((t) => sameCo(t.company, lead.company)) || null;
 
+// ---------- deal funnel: worth x close probability = new revenue, after weighted time to close ----------
+const DEF_PROB = 20, DEF_DAYS = 90;   // assumptions until there is history: tune to your numbers
+export const DEF_BPS = 35;            // default margin in basis points (35 = 0.35%)
+
+/** "500k 35 30 60" = monthly volume USD, [margin bps], [close probability %], [days to close]. Invalid → null. */
+export function parseDeal(text) {
+  const p = String(text).trim().split(/\s*[;|]\s*|,?\s+/);
+  if (p.length > 4) return null;
+  const n = p.map((x, i) => {
+    let v = x.toLowerCase().replace(/^\$/, '').replace(/(bps|[%d])$/, '');
+    if (/^\d{1,3}(,\d{3})+$/.test(v)) v = v.replace(/,/g, '');
+    const m = v.match(/^(\d+(?:\.\d+)?)([km]?)$/);
+    return m && (i === 0 || !m[2]) ? Number(m[1]) * ({ k: 1e3, m: 1e6 }[m[2]] || 1) : NaN;
+  });
+  const [volume, bps = DEF_BPS, prob, days] = n;
+  if (n.some(Number.isNaN) || !volume || !(bps >= 1 && bps <= 10000) || prob > 100) return null;   // under 1 bps = typed a percent by mistake
+  return { volume, margin: bps / 100, ...(prob !== undefined && { prob }), ...(days !== undefined && { days }) };
+}
+export const STAGES = [[5, 'Chat'], [15, 'Pain/pricing'], [30, 'Decision maker'], [60, 'Testing/terms'], [85, 'Agreed']];
+const PER_USER = 30;   // assumption: $ swapped per monthly user (5% swap × $300 × 2 a month)
+const amount = (s) => { const m = String(s ?? '').replace(/[$,%\s]/g, '').toLowerCase().match(/^(\d+(?:\.\d+)?)([km]?)$/); return m ? Number(m[1]) * ({ k: 1e3, m: 1e6 }[m[2]] || 1) : NaN; };
+/** Form fields → deal, merged over `old`: a blank field never changes a saved value. Margin arrives in bps, is stored in %. */
+export function dealFromForm(d, old) {
+  const given = (k) => String(d[k] ?? '').trim() !== '';
+  const out = { ...old };
+  if (given('volume') || given('users')) {
+    const total = given('volume') ? amount(d.volume) : amount(d.users) * PER_USER;
+    const v = Math.round((total * (given('share') ? amount(d.share) : 100)) / 100);
+    if (!(v > 0)) return { error: 'check volume / users, e.g. 500k' };
+    out.volume = v;
+  }
+  if (!out.volume) return {};   // no volume, no deal
+  if (given('margin')) {
+    const bps = amount(d.margin);
+    if (!(bps >= 1 && bps <= 10000)) return { error: 'margin is in bps, e.g. 35 = 0.35%' };
+    out.margin = bps / 100;
+  } else out.margin ??= DEF_BPS / 100;
+  for (const k of ['prob', 'days']) if (given(k)) { const n = amount(d[k]); if (!(n >= 0 && (k === 'days' || n <= 100))) return { error: 'check ' + k }; out[k] = n; }
+  return { deal: out };
+}
+export const worth = (d) => (d.volume * d.margin) / 100;   // estimated monthly
+export const usd = (n) => '$' + (n >= 1e6 ? +(n / 1e6).toFixed(2) + 'M' : n >= 1e3 ? +(n / 1e3).toFixed(1) + 'k' : Math.round(n));
+
+/** Probability / days for deals that don't set their own: your history once it exists. */
+export function defaults(all) {
+  const closed = all.filter((l) => l.deal && l.status), won = closed.filter((l) => l.status === 'won');
+  return {
+    prob: closed.length >= 5 ? Math.round((100 * won.length) / closed.length) : DEF_PROB,
+    days: won.length >= 3 ? Math.round(won.reduce((s, l) => s + (new Date(l.closedAt) - new Date(l.createdAt)) / 864e5, 0) / won.length) : DEF_DAYS,
+  };
+}
+export function funnel(leads, all = leads) {
+  const def = defaults(all), open = leads.filter((l) => l.deal && !l.status);
+  let total = 0, expected = 0, wdays = 0;
+  for (const { deal } of open) {
+    const w = worth(deal), e = (w * (deal.prob ?? def.prob)) / 100;
+    total += w; expected += e; wdays += e * (deal.days ?? def.days);
+  }
+  const won = leads.filter((l) => l.deal && l.status === 'won');
+  return { deals: open.length, worth: total, prob: total ? Math.round((100 * expected) / total) : 0, expected, days: expected ? Math.round(wdays / expected) : 0,
+    won: won.length, wonWorth: won.reduce((s, l) => s + worth(l.deal), 0) };
+}
+export const funnelText = (f) => `${f.deals} open deal${f.deals === 1 ? '' : 's'} · worth ${usd(f.worth)}/mo × ${f.prob}% = ${usd(f.expected)}/mo new revenue` +
+  (f.deals ? ` after ~${f.days} days` : '') + (f.won ? ` · won ${f.won} (${usd(f.wonWorth)}/mo)` : '');
+
 const HIGH = 70;   // fit score at/above which a target counts as "high fit"
 export const dayOf = (lead, ev) => Math.max(1, Math.floor((new Date(lead.createdAt) - new Date(ev.start + 'T00:00:00')) / 864e5) + 1);
 
@@ -128,7 +193,7 @@ const font = (f) => new URL(`./node_modules/pdfmake/fonts/Roboto/Roboto-${f}.ttf
 pdfmake.setFonts({ Roboto: { normal: font('Regular'), bold: font('Medium'), italics: font('Italic'), bolditalics: font('MediumItalic') } });
 
 /** PDF report (Buffer), modelled on the Breakpoint conference report: top line, leads by fit, missed targets, all contacts. */
-export async function reportPdf(ev, leads, responsible) {
+export async function reportPdf(ev, leads, responsible, history = leads) {
   const T = ev.targets || [];
   const by = new Map();                                         // company → leads
   for (const l of leads) { const k = norm(l.company) || 'x' + l.id; by.set(k, [...(by.get(k) || []), l]); }
@@ -156,6 +221,7 @@ export async function reportPdf(ev, leads, responsible) {
       { text: `${ev.name}: Conference Report`, fontSize: 20, bold: true },
       { text: `${ev.start} to ${ev.end} · ${responsible}`, color: '#666666', margin: [0, 2, 0, 0] },
       h('TOP LINE'), { text: top, lineHeight: 1.25 },
+      h('FUNNEL'), { text: funnelText(funnel(leads, history)), lineHeight: 1.25 },
       h(`LEADS MET (${cos.length}), BY FIT`),
       table(['Company', 'Contact', 'Days', 'Fit', 'Where it stands'], [85, 100, 40, 28, '*'],
         cos.map((c) => [c.company, c.ls.map((l) => l.name).join('; '), c.days.map((d) => 'D' + d).join(' '), c.fit ?? '-', c.ls.map((l) => l.description).filter(Boolean).join(' / ')])),
@@ -166,6 +232,13 @@ export async function reportPdf(ev, leads, responsible) {
     ],
   };
   return Buffer.from(await pdfmake.createPdf(doc).getBuffer());
+}
+
+/** Plain text → one-page-style PDF (first line is the title). */
+export async function textPdf(text) {
+  const [title, ...rest] = text.split('\n');
+  return Buffer.from(await pdfmake.createPdf({ pageMargins: [36, 36, 36, 40], defaultStyle: { font: 'Roboto', fontSize: 10, lineHeight: 1.25 },
+    content: [{ text: title, fontSize: 14, bold: true, margin: [0, 0, 0, 10] }, { text: rest.join('\n') }] }).getBuffer());
 }
 
 import { createHmac } from 'node:crypto';

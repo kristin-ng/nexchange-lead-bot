@@ -37,4 +37,26 @@ assert.ok(!verifyInit(sign(f, 'T'), 'T', 43, 1500));          // not the owner
 assert.ok(!verifyInit(sign(f, 'X'), 'T', 42, 1500));          // wrong signature
 assert.ok(!verifyInit(sign(f, 'T'), 'T', 42, 1000 + 86401));  // expired
 assert.ok(!verifyInit('', 'T', 42));
+import { parseDeal, funnel } from './lib.js';
+assert.deepEqual(parseDeal('500k, 50bps, 30%, 60d'), { volume: 500000, margin: 0.5, prob: 30, days: 60 });
+assert.deepEqual(parseDeal('1,000,000 100'), { volume: 1000000, margin: 1 });
+assert.deepEqual(parseDeal('500k'), { volume: 500000, margin: 0.35 });
+for (const bad of ['', '500k 0.35', '500k 20000', '500k 35 101', 'abc 1', '500000,100 35', '5 5 5 5 5']) assert.equal(parseDeal(bad), null, bad);
+const D = (deal, status) => ({ deal, status, createdAt: '2026-11-01', closedAt: '2026-11-11' });
+const fn = funnel([D({ volume: 1e6, margin: 1, prob: 50, days: 30 }), D({ volume: 1e6, margin: 1, prob: 10, days: 90 }), D({ volume: 5, margin: 1 }, 'lost')]);
+assert.deepEqual([fn.deals, fn.worth, fn.prob, fn.expected, fn.days], [2, 20000, 30, 6000, 40]);
+const hist = [...Array(3).fill(D({ volume: 100, margin: 1 }, 'won')), ...Array(2).fill(D({ volume: 100, margin: 1 }, 'lost'))];
+const h2 = funnel([D({ volume: 10000, margin: 1 })], hist);      // history: 3/5 won, 10 days to close
+assert.deepEqual([h2.expected, h2.days], [60, 10]);
+import { dealFromForm } from './lib.js';
+assert.deepEqual(dealFromForm({ volume: '600k', share: '33', margin: '50', prob: '15', days: '90' }), { deal: { volume: 198000, margin: 0.5, prob: 15, days: 90 } });
+assert.equal(dealFromForm({ users: '20k' }).deal.volume, 600000);
+const saved = { volume: 500000, margin: 0.4, prob: 40, days: 45 };
+assert.deepEqual(dealFromForm({ volume: '', share: '33', margin: '', prob: '', days: '' }, saved).deal, saved);   // blank changes nothing
+assert.deepEqual(dealFromForm({ prob: '60' }, saved).deal, { ...saved, prob: 60 });
+assert.deepEqual(dealFromForm({ share: '33', prob: '5', margin: '' }), {});                                      // no volume, no deal
+assert.ok(dealFromForm({ volume: 'lots' }).error); assert.ok(dealFromForm({ volume: '5k', margin: '0.35' }).error);
+assert.equal(dealFromForm({ volume: '5k' }).deal.margin, 0.35);                // default 35 bps
+assert.equal(dealFromForm({ volume: '5k', margin: '20' }).deal.margin, 0.2);   // typed one wins
+assert.equal(dealFromForm({ volume: '9m', margin: '' }, saved).deal.margin, 0.4);
 console.log('ok');
